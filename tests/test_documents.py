@@ -184,9 +184,10 @@ def test_missing_secondary_ocr_language_is_an_error():
 def test_labelled_value_in_the_next_word_paragraph():
     doc = Document()
     doc.add_paragraph("member_ref:")
-    doc.add_paragraph("AX7")
+    doc.add_paragraph("AX7\nStatus: OK")
     result = mask_bytes(serialized(doc), "docx", fields=["member_ref"])
-    assert "AX7" not in result.text and result.counts == {"CUSTOM": 1}
+    assert result.text == "member_ref:\n[CUSTOM]\nStatus: OK"
+    assert result.counts == {"CUSTOM": 1}
 
 
 def test_html_and_email_inline_values_and_nonbreaking_spaces():

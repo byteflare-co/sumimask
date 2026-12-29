@@ -358,15 +358,8 @@ impl Body {
             }
             match block {
                 Block::Text(text) => {
-                    let masked = if pending {
-                        masker.replace("CUSTOM")
-                    } else {
-                        masker.mask(&text)?
-                    };
-                    pending = text
-                        .lines()
-                        .next_back()
-                        .is_some_and(|line| masker.pending_field(line));
+                    let masked = masker.mask_with_pending(&text, pending)?;
+                    pending = masker.ends_with_pending_field(&text);
                     append(&mut out, &masked, MAX_OUTPUT)?;
                 }
                 Block::Table(rows) => {

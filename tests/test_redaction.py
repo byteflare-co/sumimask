@@ -549,3 +549,20 @@ def test_custom_field_across_pdf_page_break(tmp_path):
     assert response.returncode == 0
     assert json.loads(response.stderr)["counts"].get("CUSTOM", 0) >= 1
     assert_solid(render_page(out, 2), (65, 92, 118, 104))
+
+
+def test_repeated_custom_field_across_pdf_pages(tmp_path):
+    source = tmp_path / "continuation.pdf"
+    doc = canvas.Canvas(str(source), pagesize=(640, 270))
+    for value in ("member_ref=AX7 member_ref=", "BZ9"):
+        doc.setFont("Helvetica", 30)
+        doc.drawString(40, 135, value)
+        doc.showPage()
+    doc.save()
+    for mode in [[], ["--ocr-all"]]:
+        result = run_cli(*mode, "--field", "member_ref", source)
+        assert result.returncode == 0 and b"[CUSTOM]" in result.stdout
+        assert b"BZ9" not in result.stdout and b"AX7" not in result.stdout
+        probe = run_cli(*mode, "--check", "--report", "--field", "member_ref", source)
+        assert probe.returncode == 1 and not probe.stdout
+        assert json.loads(probe.stderr)["counts"]["CUSTOM"] >= 2

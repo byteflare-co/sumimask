@@ -86,13 +86,17 @@ fn extract_pdf(
     let layout = cropped_layout(data, deadline)?;
     let native = pdf_text_pages(&layout, pages)?;
     let mut result = String::new();
+    let mut pending = false;
     for (index, page) in native.iter().enumerate() {
         let recognized = if page.is_empty() || ocr_all {
             ocr_pdf_page(data, index + 1, lang, deadline)?
         } else {
             String::new()
         };
-        let masked = merge_views(page, &recognized, masker)?;
+        let masked = merge_views(page, &recognized, masker, pending)?;
+        // Capture a trailing label before replacing any other field in that row.
+        pending =
+            masker.ends_with_pending_field(page) || masker.ends_with_pending_field(&recognized);
         append_page(&mut result, &masked)?;
     }
     // Preserve context for a field label at the bottom of a page.
@@ -101,20 +105,20 @@ fn extract_pdf(
 
 // Match each view in its original order before deduplicating lines. A label
 // missing from one view must still protect a value visible in both views.
-fn merge_views(native: &str, ocr: &str, masker: &mut Masker) -> Result<String> {
+fn merge_views(native: &str, ocr: &str, masker: &mut Masker, pending: bool) -> Result<String> {
     use std::collections::{BTreeMap, VecDeque};
     if native.is_empty() {
-        return masker.mask(ocr);
+        return masker.mask_with_pending(ocr, pending);
     }
     if ocr.is_empty() {
-        return masker.mask(native);
+        return masker.mask_with_pending(native, pending);
     }
     let mut seen = BTreeMap::<&str, VecDeque<usize>>::new();
     let mut text = String::new();
     let mut merged = Vec::new();
     let mut values = std::collections::BTreeSet::new();
     for (source, original) in [(native, true), (ocr, false)] {
-        let spans = masker.spans(source)?;
+        let spans = masker.spans_with_pending(source, pending)?;
         for &(start, end, kind) in &spans {
             if matches!(kind, "CUSTOM" | "NAME" | "ID" | "ADDRESS" | "DOB") {
                 values.insert(source[start..end].trim());
@@ -168,6 +172,15 @@ fn merge_views(native: &str, ocr: &str, masker: &mut Masker) -> Result<String> {
     if !values.is_empty() {
         let terms = aho_corasick::AhoCorasick::new(values).map_err(|_| TOOL_LIMIT)?;
         for found in terms.find_overlapping_iter(&text) {
+            // Match an independent value, not the suffix of another product
+            // code or a single digit inside a date.
+            let token = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            let value = &text[found.start()..found.end()];
+            if (value.starts_with(token) && text[..found.start()].ends_with(token))
+                || (value.ends_with(token) && text[found.end()..].starts_with(token))
+            {
+                continue;
+            }
             if merged.len() >= 400_000 {
                 return Err(TOOL_LIMIT);
             }
@@ -695,8 +708,25 @@ mod tests {
             ("member_ref:\nFooter", "member_ref:\nAX7"),
         ] {
             let mut m = Masker::new(&[], &["member_ref".into()])?;
-            let output = merge_views(native, ocr, &mut m)?;
+            let output = merge_views(native, ocr, &mut m, false)?;
             assert!(!output.contains("AX7") && output.contains("[CUSTOM]"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn page_continuations_cover_both_views_and_respect_token_edges() -> Result<()> {
+        let mut m = Masker::new(&[], &["member_ref".into()])?;
+        let pending = m.ends_with_pending_field("member_ref=AX7 member_ref=\n");
+        assert!(pending);
+        assert_eq!(
+            merge_views("BZ9", "BZ9/", &mut m, pending)?,
+            "[CUSTOM]\n[CUSTOM]"
+        );
+        for (value, public) in [("AX7", "Product: TAX7"), ("1", "2026-01-11")] {
+            let view = format!("member_ref: {value}\n{public}");
+            let result = merge_views(&view, value, &mut m, false)?;
+            assert_eq!(result, format!("member_ref: [CUSTOM]\n{public}\n[CUSTOM]"));
         }
         Ok(())
     }

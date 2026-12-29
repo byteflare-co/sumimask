@@ -4,7 +4,10 @@ use std::ops::Range;
 use unicode_normalization::UnicodeNormalization;
 
 use super::{Hit, Line, Rect, Word};
-use crate::{detect::Masker, MaskError, Result};
+use crate::{
+    detect::{label_boundary, Masker},
+    MaskError, Result,
+};
 
 const INVALID_TSV: MaskError = MaskError("invalid OCR TSV or word coordinates");
 const HEADER: &str =
@@ -97,6 +100,20 @@ impl Projection {
         let start = self.text.len();
         self.text.push_str(text);
         self.words.push(start..self.text.len());
+    }
+
+    // OCR inserts spaces on both sides of punctuation even inside a code.
+    // Treat a standalone pipe as a column divider only with actual whitespace.
+    fn separated_column(&self, line: &Line, pos: usize) -> bool {
+        let i = self.words.partition_point(|r| r.end <= pos);
+        if i == 0 || i + 1 >= line.len() {
+            return false;
+        }
+        let left = line[i - 1].rect;
+        let mid = line[i].rect;
+        let right = line[i + 1].rect;
+        mid.x.saturating_sub(left.x + left.w) >= mid.h
+            && right.x.saturating_sub(mid.x + mid.w) >= mid.h
     }
 
     fn word_range(&self, bytes: Range<usize>) -> Range<usize> {
@@ -204,7 +221,8 @@ pub(super) fn find_page_hits(
                     kind = None;
                 }
                 '|' | '｜'
-                    if spaced.text[..end].ends_with(char::is_whitespace)
+                    if (kind != Some("CUSTOM") || spaced.separated_column(line, end))
+                        && spaced.text[..end].ends_with(char::is_whitespace)
                         && spaced.text[end + ch.len_utf8()..].starts_with(char::is_whitespace) =>
                 {
                     collect_segment(&spaced, start..end, kind, masker, &mut matches)?;
@@ -267,10 +285,17 @@ fn find_label(
     let earliest = start.max(end.saturating_sub(2048));
     let first = spaced.words.partition_point(|word| word.start < earliest);
     let last = spaced.words.partition_point(|word| word.start < end);
+    let extra = spaced.text[start..end]
+        .char_indices()
+        .rev()
+        .take_while(|(i, _)| start + i >= earliest)
+        .filter(|(_, ch)| !ch.is_whitespace() && label_boundary(*ch))
+        .map(|(i, ch)| start + i + ch.len_utf8());
     let starts = (start == earliest)
         .then_some(start)
         .into_iter()
-        .chain(spaced.words[first..last].iter().map(|word| word.start));
+        .chain(spaced.words[first..last].iter().map(|word| word.start))
+        .chain(extra);
     for key_start in starts {
         let key = spaced.text[key_start..end].trim();
         if key.is_empty()
@@ -585,6 +610,27 @@ mod tests {
             let hits = find_hits(&[line(&["Alpha;", "Beta"])], &m, whole)?;
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].rect.w, 18);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn punctuation_inside_a_word_or_a_split_code() -> Result<()> {
+        let m = Masker::new(&[], &["member_ref".into(), "会員番号".into()])?;
+        assert_eq!(
+            ranges(&line(&["member_ref:", "AX", "|", "B7"]), &m)?,
+            [(10, 28, "CUSTOM")]
+        );
+        for label in [
+            "12/30、会員番号：",
+            "見本様（会員番号：",
+            "status=ok,member_ref=",
+        ] {
+            let hits = ranges(&line(&[label, "A17"]), &m)?;
+            assert!(
+                hits.iter().any(|(x, w, k)| *x + *w >= 18 && *k == "CUSTOM"),
+                "{label}: {hits:?}"
+            );
         }
         Ok(())
     }
