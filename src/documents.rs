@@ -55,6 +55,21 @@ fn html(input: &str) -> Result<String> {
                         "p" | "br"
                             | "hr"
                             | "div"
+                            | "dl"
+                            | "dd"
+                            | "dt"
+                            | "option"
+                            | "pre"
+                            | "address"
+                            | "form"
+                            | "fieldset"
+                            | "footer"
+                            | "header"
+                            | "nav"
+                            | "aside"
+                            | "figcaption"
+                            | "main"
+                            | "summary"
                             | "li"
                             | "table"
                             | "tr"
@@ -98,21 +113,42 @@ pub(crate) fn markup(input: &str, fmt: &str, m: &mut Masker) -> Result<String> {
     .map_err(|_| INVALID)?;
     let mut text = String::new();
     let mut skip_until = 0;
+    let mut fragments = Vec::new();
     for node in doc.descendants() {
         if node.range().start < skip_until {
             continue;
         }
         if node.is_element() {
             if let Some(kind) = m.field_kind(node.tag_name().name()) {
-                text.push_str(&m.replace(kind));
+                if node
+                    .descendants()
+                    .any(|n| n.is_text() && n.text().is_some_and(|t| !t.trim().is_empty()))
+                {
+                    text.push_str(&m.replace(kind));
+                }
                 skip_until = node.range().end;
             }
         } else if node.is_text() {
-            text.push_str(node.text().unwrap_or_default());
+            let part = node.text().unwrap_or_default();
+            let start = text.len();
+            text.push_str(part);
+            if !part.trim().is_empty() {
+                fragments.push(start..text.len());
+            }
         }
     }
     require_text(&text)?;
-    m.mask(text.trim())
+    // Check both the joined inline runs and the original text nodes. A
+    // quantity in a sibling element must not invalidate an adjacent phone.
+    let mut spans = m.spans(&text)?;
+    if fragments.len() > 1 {
+        for range in fragments {
+            for (start, end, kind) in m.spans(&text[range.clone()])? {
+                spans.push((range.start + start, range.start + end, kind));
+            }
+        }
+    }
+    Ok(m.mask_ranges(&text, spans)?.trim().to_owned())
 }
 
 pub(crate) fn email(bytes: &[u8], m: &mut Masker) -> Result<String> {

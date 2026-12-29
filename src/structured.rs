@@ -248,7 +248,8 @@ fn safe_for_sheet(value: &str) -> bool {
             && !c.is_control()
             && !matches!(c, '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{2060}')
     });
-    !matches!(first, Some('=' | '+' | '-' | '@'))
+    value.trim() == "-"
+        || !matches!(first, Some('=' | '+' | '-' | '@'))
         || value.trim().parse::<f64>().is_ok_and(f64::is_finite)
 }
 

@@ -50,7 +50,11 @@ def mask_text(text: str, *, terms: Sequence[str] = (), strict: bool = False) -> 
     """Replace detected spans and optional literal terms in a string."""
     if not isinstance(text, str):
         raise TypeError("text must be a string")
-    return mask_bytes(text.encode("utf-8"), "txt", terms=terms, strict=strict).text
+    try:
+        encoded = text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise MaskError("invalid text encoding") from None
+    return mask_bytes(encoded, "txt", terms=terms, strict=strict).text
 
 
 def mask_bytes(

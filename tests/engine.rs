@@ -221,3 +221,24 @@ fn strict_placeholders_are_not_columns_on_a_second_pass() -> Result<()> {
     assert!(!mask_bytes(output.text.as_bytes(), "csv", &options)?.detected());
     Ok(())
 }
+
+#[test]
+fn adjacent_xml_and_html_fields_do_not_hide_a_phone() -> Result<()> {
+    assert_eq!(
+        process("<r><item>090-1234-5678</item><qty>3</qty></r>", "xml")?.text,
+        "[PHONE]3"
+    );
+    assert_eq!(
+        process(
+            "<dl><dd>090-1234-5678</dd><dd>03-1234-5678</dd></dl>",
+            "html"
+        )?
+        .text,
+        "[PHONE]\n[PHONE]"
+    );
+    assert_eq!(
+        process("<r>demo<b>user@example.org</b></r>", "xml")?.text,
+        "[EMAIL]"
+    );
+    Ok(())
+}

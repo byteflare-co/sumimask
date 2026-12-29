@@ -1,4 +1,4 @@
-use crate::{MaskError, Result, MAX_INPUT, MAX_OUTPUT, MAX_TEXT};
+use crate::{detect::Masker, MaskError, Result, MAX_INPUT, MAX_OUTPUT, MAX_TEXT};
 use image::codecs::{png::PngDecoder, webp::WebPDecoder};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 const MAX_PAGES: usize = 32;
 const MAX_IMAGE_SIDE: u32 = 8_192;
-const MAX_IMAGE_PIXELS: u64 = 12_000_000;
+const MAX_IMAGE_PIXELS: u64 = 13_000_000;
 const PDF_RENDER_SIDE: usize = 2_400;
 const MAX_RENDER_BYTES: usize = (PDF_RENDER_SIDE + 1).pow(2) + 64;
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
@@ -21,7 +21,13 @@ const TOOL_LIMIT: MaskError = MaskError("visual extraction output exceeds size l
 #[cfg(unix)]
 const TIMED_OUT: MaskError = MaskError("visual extraction timed out");
 
-pub(crate) fn extract_visual(data: &[u8], fmt: &str, ocr_all: bool, lang: &str) -> Result<String> {
+pub(crate) fn extract_visual(
+    masker: &mut Masker,
+    data: &[u8],
+    fmt: &str,
+    ocr_all: bool,
+    lang: &str,
+) -> Result<String> {
     if data.is_empty() || data.len() > MAX_INPUT {
         return Err(MaskError("invalid visual input size"));
     }
@@ -31,11 +37,11 @@ pub(crate) fn extract_visual(data: &[u8], fmt: &str, ocr_all: bool, lang: &str) 
 
     let deadline = Instant::now() + DOCUMENT_TIMEOUT;
     if fmt == "pdf" {
-        return extract_pdf(data, ocr_all, lang, deadline);
+        return extract_pdf(masker, data, ocr_all, lang, deadline);
     }
 
     let raster = image_raster(data, raster_format(fmt)?)?;
-    ocr(&raster, lang, deadline)
+    masker.mask(&ocr(&raster, lang, deadline)?)
 }
 
 pub(crate) fn raster_format(fmt: &str) -> Result<ImageFormat> {
@@ -58,7 +64,13 @@ pub(crate) fn valid_language(lang: &str) -> bool {
         })
 }
 
-fn extract_pdf(data: &[u8], ocr_all: bool, lang: &str, deadline: Instant) -> Result<String> {
+fn extract_pdf(
+    masker: &mut Masker,
+    data: &[u8],
+    ocr_all: bool,
+    lang: &str,
+    deadline: Instant,
+) -> Result<String> {
     if !data.starts_with(b"%PDF-") {
         return Err(MaskError("invalid PDF header"));
     }
@@ -75,35 +87,73 @@ fn extract_pdf(data: &[u8], ocr_all: bool, lang: &str, deadline: Instant) -> Res
     let native = pdf_text_pages(&layout, pages)?;
     let mut result = String::new();
     for (index, page) in native.iter().enumerate() {
-        if !page.is_empty() {
-            append_page(&mut result, page)?;
-        }
-        if page.is_empty() || ocr_all {
-            let text = ocr_pdf_page(data, index + 1, lang, deadline)?;
-            // Keep repeated lines on the same page. Remove only as many
-            // exact matches as the native text already supplied.
-            let mut seen = std::collections::BTreeMap::new();
-            for line in page.lines() {
-                *seen.entry(line.trim()).or_insert(0usize) += 1;
-            }
-            let extra = text
-                .lines()
-                .filter(|line| {
-                    if let Some(count) = seen.get_mut(line.trim()).filter(|n| **n > 0) {
-                        *count -= 1;
-                        false
-                    } else {
-                        true
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !extra.trim().is_empty() {
-                append_page(&mut result, extra.trim())?;
-            }
-        }
+        let recognized = if page.is_empty() || ocr_all {
+            ocr_pdf_page(data, index + 1, lang, deadline)?
+        } else {
+            String::new()
+        };
+        let masked = merge_views(page, &recognized, masker)?;
+        append_page(&mut result, &masked)?;
     }
     Ok(result)
+}
+
+// Match each view in its original order before deduplicating lines. A label
+// missing from one view must still protect a value visible in both views.
+fn merge_views(native: &str, ocr: &str, masker: &mut Masker) -> Result<String> {
+    use std::collections::{BTreeMap, VecDeque};
+    if native.is_empty() {
+        return masker.mask(ocr);
+    }
+    if ocr.is_empty() {
+        return masker.mask(native);
+    }
+    let mut seen = BTreeMap::<&str, VecDeque<usize>>::new();
+    let mut text = String::new();
+    let mut merged = Vec::new();
+    for (source, original) in [(native, true), (ocr, false)] {
+        let spans = masker.spans(source)?;
+        let mut pos = 0;
+        for row in source.split_inclusive('\n') {
+            let line = row.trim_end_matches('\n');
+            let found = if original {
+                None
+            } else {
+                seen.get_mut(line).and_then(VecDeque::pop_front)
+            };
+            let dest = if let Some(offset) = found {
+                offset
+            } else {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                let offset = text.len();
+                if offset + line.len() > MAX_TEXT {
+                    return Err(TOOL_LIMIT);
+                }
+                text.push_str(line);
+                if original {
+                    seen.entry(line).or_default().push_back(offset);
+                }
+                offset
+            };
+            let first = spans.partition_point(|s| s.1 <= pos);
+            for &(from, to, kind) in &spans[first..] {
+                if from >= pos + line.len() {
+                    break;
+                }
+                if !line.is_empty() {
+                    merged.push((
+                        dest + from.saturating_sub(pos),
+                        dest + line.len().min(to - pos),
+                        kind,
+                    ));
+                }
+            }
+            pos += row.len();
+        }
+    }
+    masker.mask_ranges(&text, merged)
 }
 
 pub(crate) fn pdf_page_count(info: &[u8]) -> Result<usize> {
@@ -141,7 +191,7 @@ pub(crate) fn parse_layout(layout: &[u8]) -> Result<roxmltree::Document<'_>> {
         xml,
         roxmltree::ParsingOptions {
             allow_dtd: true,
-            nodes_limit: 600_000,
+            nodes_limit: 1_000_000,
             ..Default::default()
         },
     )
@@ -614,13 +664,28 @@ mod tests {
     }
 
     #[test]
+    fn preserves_field_context_in_both_views() -> Result<()> {
+        for (native, ocr) in [
+            ("AX7", "member_ref:\nAX7"),
+            ("member_ref:\nAX7", "AX7"),
+            ("member_ref:\nFooter", "member_ref:\nAX7"),
+        ] {
+            let mut m = Masker::new(&[], &["member_ref".into()])?;
+            let output = merge_views(native, ocr, &mut m)?;
+            assert!(!output.contains("AX7") && output.contains("[CUSTOM]"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_oversize_inputs_and_page_output() {
+        let mut m = Masker::new(&[], &[]).unwrap();
         let input = vec![0; MAX_INPUT + 1];
         assert_eq!(
-            extract_visual(&input, "png", false, "eng"),
+            extract_visual(&mut m, &input, "png", false, "eng"),
             Err(MaskError("invalid visual input size"))
         );
-        assert!(extract_visual(b"invalid", "pdf", false, "eng").is_err());
+        assert!(extract_visual(&mut m, b"invalid", "pdf", false, "eng").is_err());
 
         let mut text = "x".repeat(MAX_TEXT - 2);
         assert_eq!(append_page(&mut text, "z"), Err(TOOL_LIMIT));
@@ -643,7 +708,7 @@ mod tests {
     #[test]
     fn rejects_images_over_the_pixel_budget() {
         let mut png = Vec::new();
-        let (width, height) = (4_000, 3_001);
+        let (width, height) = (4_000, 3_251);
         PngEncoder::new(&mut png)
             .write_image(
                 &vec![0; (width * height) as usize],

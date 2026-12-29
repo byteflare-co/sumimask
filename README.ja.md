@@ -55,7 +55,7 @@ sudo apt-get install poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr
 # 顧客一覧。独自の列も伏せ、新しいファイルに保存する
 sumimask customers.csv --field 会員番号 --report -o masked.csv
 
-# ログ。手元の辞書にある人名や固有語も伏せる
+# JSON Lines 形式のログ。手元の辞書にある人名や固有語も伏せる
 sumimask --format jsonl --terms-file terms.txt -o masked.jsonl < events.ndjson
 
 # 日本語と英語が混在する PDF を画像部分も含めて文字認識する
@@ -79,9 +79,11 @@ sumimask --check --report exported.json
 | JSON・JSONL・NDJSON | キー、数値、配列、入れ子を処理。キーの重複や置換後の衝突はエラー |
 | YAML・TOML | JSON に変換。コメントは残らず、YAML の別名やマージは対象外 |
 | HTML・XML・EML | 本文のテキストを抽出。属性値、メールの件名、ヘッダー、添付は除外 |
-| DOCX・XLSX・PPTX・ODT・ODS・ODP | 本文・表・スライドをテキスト化。数式セル、埋め込み画像や発表者ノートなどは省略 |
+| DOCX・XLSX・PPTX・ODT・ODS・ODP | 本文・表・スライドをテキスト化。表の先頭の空でない行を見出しとして使うため、表題付きの表や縦型の帳票は見落としに注意。数式セル、埋め込み画像や発表者ノートなどは省略 |
 | PDF | 文字のないページは文字認識。文字があるページ内の画像も読むには `--ocr-all` を指定。元の文字と認識結果の同一行を照合し、表記の違いにより重複する場合があります |
 | PNG・JPEG・TIFF・BMP・WebP | 文字認識したテキストのみ。顔や署名、バーコードは検出しません |
+
+HTML の CSS や Word の継承スタイルで隠した文字も抽出されることがあります。
 
 メール、電話、郵便番号、マイナンバー形式の12桁の数字、カード番号候補、IP・MAC アドレスなどを検出します。氏名・住所・生年月日は、ラベル、敬称、列名などの手掛かりに依存します。長い数値は日時や管理番号も含めて伏せることがあります。音声・動画、旧形式の Office、暗号化 PDF、一般の圧縮ファイルには対応しません。
 
@@ -128,6 +130,6 @@ const report = await redactFile("input.pdf", "share.pdf", { lang: "jpn+eng", str
 
 > $sumimask で contacts.csv の個人情報と会員番号を伏せて review.csv に保存して。原文も処理後の本文も表示せず、件数だけ報告して。
 
-入力ファイルは最大 32 MiB、本文は 4 MiB、出力本文は 16 MiB、PDF は 32 ページ、画像は 1,200 万画素までです。出所を信頼できないファイルは、通信と資源を制限した隔離環境で処理してください。[詳しい仕様](README.md#rules-and-limits)と[安全上の注意](SECURITY.md)も参照してください。
+入力ファイルは最大 32 MiB、本文は 4 MiB、出力本文は 16 MiB、PDF は 32 ページ、画像は 1,300 万画素までです。外部ツールには1回20秒、文書全体で120秒の上限があります。出所を信頼できないファイルは、通信と資源を制限した隔離環境で処理してください。[詳しい仕様](README.md#rules-and-limits)と[安全上の注意](SECURITY.md)も参照してください。
 
 [MIT ライセンス](LICENSE)

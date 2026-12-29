@@ -196,14 +196,14 @@ pub fn mask_bytes(data: &[u8], format: &str, options: &Options) -> Result<MaskRe
             office::mask_office(data, fmt, &mut m)?
         }
         "pdf" | "png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff" | "webp" => {
-            let body = visual::extract_visual(data, fmt, options.ocr_all, &options.lang)?;
+            let body = visual::extract_visual(&mut m, data, fmt, options.ocr_all, &options.lang)?;
             documents::require_text(&body)?;
             warnings.push(EXTRACT);
             warnings.push(OCR);
             if fmt == "pdf" && !options.ocr_all {
                 warnings.push("Images on PDF pages with a text layer are omitted. Use --ocr-all to recognize entire pages.");
             }
-            m.mask(&body)?
+            body
         }
         "eml" => {
             warnings.push(EXTRACT);

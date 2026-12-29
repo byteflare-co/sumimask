@@ -164,6 +164,20 @@ fn execute(args: Args) -> Result<u8> {
                 | "htm"
                 | "xhtml"
                 | "svg"
+                | "xml"
+                | "eml"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "docx"
+                | "pptx"
+                | "xlsx"
+                | "odt"
+                | "ods"
+                | "odp"
+                | "doc"
+                | "xls"
+                | "ppt"
         ) {
             return Err(MaskError(
                 "choose a text destination, or use --redact for PNG and PDF",
@@ -177,6 +191,27 @@ fn execute(args: Args) -> Result<u8> {
             mask_bytes(&data, fmt.unwrap_or("txt"), &opts)?
         }
     };
+    if let Some(ext) = args
+        .output
+        .as_deref()
+        .and_then(Path::extension)
+        .and_then(|v| v.to_str())
+    {
+        let ext = ext.to_ascii_lowercase();
+        let actual = if args.json {
+            "json"
+        } else {
+            result.format.as_str()
+        };
+        if matches!(ext.as_str(), "csv" | "tsv" | "json" | "jsonl" | "ndjson")
+            && ext != actual
+            && !(ext == "ndjson" && actual == "jsonl")
+        {
+            return Err(MaskError(
+                "destination extension does not match output format",
+            ));
+        }
+    }
     if args.report {
         let report = serde_json::json!({"counts":result.counts,"format":result.format,"warnings":result.warnings});
         writeln!(io::stderr().lock(), "{report}").map_err(|_| WRITE)?;

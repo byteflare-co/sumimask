@@ -48,11 +48,13 @@ sumimask --report -o "$output" -- "$input"
 
 For a pipe specify the input format and omit the input path. To check without
 saving, use `--check --report` on the input. After creating a file, recheck the
-new output using its actual format, matching dictionary, strict setting and
+new output using its actual format, matching dictionary, every original `--field` option, strict setting and
 languages. Add `--ocr-all` when checking PDFs.
 
 ```sh
 sumimask --check --report -- "$output"
+# If the PDF was processed with the following options, repeat them here.
+sumimask --check --report --strict --field member_ref --lang jpn+eng --ocr-all -- "$output"
 ```
 
 3. Check exit codes. Masking must exit 0. In check mode 0 means no matches,

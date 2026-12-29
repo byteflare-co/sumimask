@@ -86,6 +86,7 @@ pub(super) fn parse_tsv(tsv: &[u8], width: u32, height: u32) -> Result<Vec<Line>
 struct Projection {
     text: String,
     words: Vec<Range<usize>>,
+    gaps: Vec<bool>,
 }
 
 impl Projection {
@@ -112,8 +113,16 @@ pub(super) fn find_hits(lines: &[Line], masker: &Masker, whole_line: bool) -> Re
         let mut spaced = Projection {
             text: String::new(),
             words: Vec::new(),
+            gaps: Vec::new(),
         };
-        for word in line {
+        for (i, word) in line.iter().enumerate() {
+            spaced.gaps.push(
+                i > 0 && {
+                    let prev = line[i - 1].rect;
+                    let gap = word.rect.x.saturating_sub(prev.x + prev.w);
+                    gap.saturating_mul(4) >= prev.h.min(word.rect.h)
+                },
+            );
             spaced.push(&word.text, " ");
         }
 
@@ -124,8 +133,18 @@ pub(super) fn find_hits(lines: &[Line], masker: &Masker, whole_line: bool) -> Re
         pending = masker.custom_value_start(&spaced.text) == Some(spaced.text.len());
         // A literal term may cross a field boundary or include punctuation.
         if masker.has_terms() {
-            for (from, to, kind) in masker.spans(&spaced.text)? {
-                matches.push((spaced.word_range(from..to), kind));
+            let mut joined = Projection {
+                text: String::new(),
+                words: Vec::new(),
+                gaps: Vec::new(),
+            };
+            for word in line {
+                joined.push(&word.text, "");
+            }
+            for view in [&spaced, &joined] {
+                for (from, to, kind) in masker.term_spans(&view.text)? {
+                    matches.push((view.word_range(from..to), kind));
+                }
             }
         }
         let mut start = 0;
@@ -286,21 +305,17 @@ fn collect_segment(
         let mut compact = Projection {
             text: String::new(),
             words: Vec::new(),
+            gaps: Vec::new(),
         };
-        for word in &spaced.words[words.clone()] {
+        for index in words.clone() {
+            let word = &spaced.words[index];
             let value = &spaced.text[word.start.max(start)..word.end.min(end)];
-            // Preserve a recognizable heading when compacting fragments.
-            let separator = if compact.text.len() <= 7
-                && matches!(
-                    compact.text.to_ascii_lowercase().as_str(),
-                    "contact" | "email" | "mail" | "ref" | "phone" | "tel"
-                )
-                && !value.starts_with(['@', '＠', '.', '．', '-', '+'])
-            {
-                " "
-            } else {
-                ""
-            };
+            // Keep a visible space between independent Latin words. Preserve
+            // tight character runs, punctuation splits and Japanese fragments.
+            let separate = spaced.gaps[index]
+                && compact.text.ends_with(|c: char| c.is_ascii_alphanumeric())
+                && value.starts_with(|c: char| c.is_ascii_alphanumeric());
+            let separator = if separate { " " } else { "" };
             compact.push(value, separator);
         }
         for (from, to, kind) in masker.spans(&compact.text)? {
@@ -512,12 +527,35 @@ mod tests {
     #[test]
     fn partial_email_and_terms_crossing_separators_are_fully_covered() -> Result<()> {
         let masker = Masker::new(&["Alpha; Beta".into()], &[])?;
-        let words = line(&["Contact", "demo", "user@example.invalid"]);
-        assert_eq!(ranges(&words, &masker)?, [(10, 18, "EMAIL")]);
+        let mut words = line(&["Contact", "demo", "user@example.invalid"]);
+        words[2].rect.x = 18;
+        assert_eq!(ranges(&words, &masker)?, [(10, 16, "EMAIL")]);
         assert_eq!(
             ranges(&line(&["Alpha;", "Beta"]), &masker)?,
             [(0, 18, "CUSTOM")]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn complete_email_does_not_absorb_public_words() -> Result<()> {
+        let masker = Masker::new(&[], &[])?;
+        let words = line(&["Public", "q@example.invalid", "Notes"]);
+        assert_eq!(ranges(&words, &masker)?, [(10, 8, "EMAIL")]);
+        assert_eq!(
+            ranges(&line(&["taro.", "user@example.invalid"]), &masker)?,
+            [(0, 18, "EMAIL")]
+        );
+        assert_eq!(
+            ranges(&line(&["山", "田", "太", "郎様"]), &masker)?,
+            [(0, 38, "NAME")]
+        );
+        let m = Masker::new(&["Alpha;Beta".into()], &[])?;
+        for whole in [false, true] {
+            let hits = find_hits(&[line(&["Alpha;", "Beta"])], &m, whole)?;
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].rect.w, 18);
+        }
         Ok(())
     }
 
