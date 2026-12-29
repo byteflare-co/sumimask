@@ -87,6 +87,8 @@ test("a text string is UTF-8 even when a file encoding is configured", async () 
 
 test("invalid options cannot silently skip a requested field or change modes", async () => {
   const input = Buffer.from("account\nExample\n");
+  await assert.rejects(maskBytes(input, "csv", { binary, field: "account" }), TypeError);
+  await assert.rejects(maskText(address, { binary, wholeLine: true }), TypeError);
   for (const fields of ["account", ["account", 0], Array(1), null]) {
     await assert.rejects(maskBytes(input, "csv", { binary, fields }), TypeError);
   }

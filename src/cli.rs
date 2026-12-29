@@ -62,6 +62,14 @@ struct Args {
 
 const WRITE: MaskError = MaskError("cannot write output; use a new path in a writable directory");
 
+// Only a fast failure check. The atomic persist_noclobber below handles races.
+pub(crate) fn ensure_new(path: &Path) -> Result<()> {
+    match path.symlink_metadata() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(WRITE),
+    }
+}
+
 pub(crate) fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -82,6 +90,9 @@ fn stdin_bytes() -> Result<Vec<u8>> {
 }
 
 fn execute(args: Args) -> Result<u8> {
+    if let Some(output) = args.output.as_deref() {
+        ensure_new(output)?;
+    }
     let terms = if let Some(file) = args.terms_file {
         let bytes = read_path(&file, 256 * 1024)?;
         let input =
@@ -141,10 +152,21 @@ fn execute(args: Args) -> Result<u8> {
     {
         if matches!(
             ext.to_ascii_lowercase().as_str(),
-            "png" | "pdf" | "jpg" | "jpeg" | "bmp" | "tiff" | "tif" | "webp"
+            "png"
+                | "pdf"
+                | "jpg"
+                | "jpeg"
+                | "bmp"
+                | "tiff"
+                | "tif"
+                | "webp"
+                | "html"
+                | "htm"
+                | "xhtml"
+                | "svg"
         ) {
             return Err(MaskError(
-                "use --redact for visual output, or choose a text destination",
+                "choose a text destination, or use --redact for PNG and PDF",
             ));
         }
     }

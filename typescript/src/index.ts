@@ -121,6 +121,11 @@ function run(
   input?: Uint8Array | string,
 ): Promise<MaskResult> {
   const args = ["--json", ...commonArgs(options)];
+  if (Object.keys(options).some((key) =>
+    !["binary", "termsFile", "fields", "lang", "ocrAll", "encoding", "strict"].includes(key)
+  )) {
+    throw new TypeError("Unsupported masking option.");
+  }
   if (options.encoding !== undefined && typeof options.encoding !== "string") {
     throw new TypeError("The encoding option must be a string.");
   }

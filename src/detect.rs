@@ -91,6 +91,54 @@ impl Masker {
         })
     }
 
+    /// Position after a user-specified label, shared by extraction and redaction.
+    /// An empty remainder means the value is on the following recognized line.
+    pub(crate) fn custom_value_start(&self, line: &str) -> Option<usize> {
+        if self.fields.is_empty() {
+            return None;
+        }
+        let key = line.split([':', '：', '=', '＝']).next()?;
+        if key.len() <= 2048 && self.field_kind(key) == Some(CUSTOM) {
+            let rest = line[key.len()..]
+                .trim_start_matches([':', '：', '=', '＝'])
+                .trim_start();
+            return Some(line.len() - rest.len());
+        }
+        // An OCR engine can turn a gap between columns into a single space.
+        let start = line.trim_start();
+        let (label, rest) = start.split_once(char::is_whitespace)?;
+        (label.len() <= 2048 && self.field_kind(label) == Some(CUSTOM))
+            .then(|| line.len() - rest.trim_start().len())
+    }
+
+    fn collect_fields(&self, text: &str, matches: &mut Vec<Span>) -> Result<()> {
+        let mut offset = 0;
+        let mut pending = false;
+        for row in text.split_inclusive('\n') {
+            let line = row.trim_end();
+            if !line.is_empty() {
+                let value_start = if pending {
+                    Some(line.len() - line.trim_start().len())
+                } else {
+                    self.custom_value_start(line)
+                };
+                pending = value_start == Some(line.len());
+                if let Some(start) = value_start.filter(|&s| s < line.len()) {
+                    let value = &line[start..];
+                    if value != "[CUSTOM]" {
+                        push_match(matches, offset, start, line.len(), CUSTOM, 0)?;
+                    }
+                }
+            }
+            offset += row.len();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_terms(&self) -> bool {
+        self.terms.is_some()
+    }
+
     pub(crate) fn with_strict(mut self, enabled: bool) -> Self {
         self.strict = enabled;
         self
@@ -131,6 +179,24 @@ impl Masker {
                     | "会員番号"
                     | "会員id"
                     | "送り状番号"
+                    | "暗証番号"
+                    | "解錠コード"
+                    | "入室番号"
+                    | "入室コード"
+                    | "ドアコード"
+                    | "キーボックス"
+                    | "パスコード"
+                    | "アクセスコード"
+                    | "ワンタイムパスワード"
+                    | "認証番号"
+                    | "pin"
+                    | "pincode"
+                    | "passcode"
+                    | "doorcode"
+                    | "accesscode"
+                    | "keybox"
+                    | "verificationcode"
+                    | "otp"
             )
         {
             return Some(ID);
@@ -223,7 +289,12 @@ impl Masker {
         }
         let folded = fold_width(text);
         let mut matches = Vec::new();
-        let mut start = 0;
+        // A URL can start inside another identifier (including an email
+        // address). Detect both on the original input before merging spans.
+        if !self.fields.is_empty() {
+            self.collect_fields(&folded, &mut matches)?;
+        }
+        self.collect_unprotected(&folded, 0, &mut matches)?;
         if self.strict {
             for url in self.rules.url.find_iter(&folded) {
                 let value = trim_url(url.as_str());
@@ -231,13 +302,17 @@ impl Masker {
                     && !folded[..url.start()].ends_with(['@', '.'])
                     && valid_url(value)
                 {
-                    self.collect_unprotected(&folded[start..url.start()], start, &mut matches)?;
-                    start = url.start() + value.len();
-                    push_match(&mut matches, 0, url.start(), start, URL, 0)?;
+                    push_match(
+                        &mut matches,
+                        0,
+                        url.start(),
+                        url.start() + value.len(),
+                        URL,
+                        0,
+                    )?;
                 }
             }
         }
-        self.collect_unprotected(&folded[start..], start, &mut matches)?;
         if matches.is_empty() {
             return Ok(Vec::new());
         }
@@ -452,7 +527,7 @@ impl Rules {
         // A masked header only matches an explicitly selected, literal
         // marker. Otherwise a second pass could treat "[EMAIL]" as "email".
         if self
-            .protected
+            .strict_protected
             .find(key)
             .is_some_and(|span| span.range() == (0..key.len()))
         {
@@ -494,7 +569,7 @@ impl Rules {
         )?;
         rule(
             NAME,
-            r"(?i:(?:(?:full|first|last|given|family|customer|legal)[ _-]*)?name|氏名|姓名|お名前|名前)[ \t]{0,8}(?:[:=]|は)[ \t]{0,8}(?P<value>[\p{Han}\p{Hiragana}\p{Katakana}々ー]{1,16}(?:[ \t・][\p{Han}\p{Hiragana}\p{Katakana}々ー]{1,16}){0,3}|[A-Za-z][A-Za-z'’-]{0,39}(?:[ \t]{1,4}[A-Z][A-Za-z'’-]{0,39}){0,4})",
+            r"(?i:(?:(?:full|first|last|given|family|customer|legal)[ _-]*)?name|氏名|姓名|お名前|名前)[ \t]{0,8}(?:[:=]|は)[ \t]{0,8}(?P<value>[\p{Han}\p{Hiragana}\p{Katakana}々ー]{1,16}(?:[ \t・][\p{Han}\p{Hiragana}\p{Katakana}々ー]{1,16}){0,3}|[\p{Latin}][\p{Latin}\p{M}'’‐-]*(?:[ \t]+[\p{Latin}][\p{Latin}\p{M}'’‐-]*)*)",
             true,
             valid_name,
         )?;
@@ -1030,6 +1105,34 @@ mod tests {
             .mask("example.org/guest?ref=ABC123XZ / AB93C8D4 / 暗証番号：4321 / PIN: 9876")?;
         assert_eq!(value, "[URL] / [ID] / 暗証番号：[ID] / PIN: [ID]");
         assert_eq!(value, masker.mask(&value)?);
+        Ok(())
+    }
+
+    #[test]
+    fn labelled_names_and_explicit_fields_cover_complete_values() -> Result<()> {
+        let mut m = Masker::new(&[], &["member_ref".into()])?;
+        for name in [
+            "Alice de Example",
+            "Maël D’Exémple",
+            "María del Río",
+            "Jose\u{301} Silva",
+        ] {
+            assert_eq!(m.mask(&format!("Name: {name}"))?, "Name: [NAME]");
+        }
+        for sep in [": ", "：", "\n", "  ", ":\n\n"] {
+            let masked = m.mask(&format!("member_ref{sep}AX7"))?;
+            assert_eq!(masked, format!("member_ref{sep}[CUSTOM]"));
+            assert_eq!(m.mask(&masked)?, masked);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strict_urls_do_not_split_other_identifiers() -> Result<()> {
+        let mut m = Masker::new(&["start https://example.org/ end".into()], &[])?.with_strict(true);
+        let masked = m.mask("demo+www.shop@example.test start https://example.org/ end")?;
+        assert_eq!(masked, "[EMAIL] [URL]");
+        assert_eq!(m.mask(&masked)?, masked);
         Ok(())
     }
 

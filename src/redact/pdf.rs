@@ -1,8 +1,8 @@
 use super::{Line, Rect, Word, MAX_ARTIFACT};
-use crate::{visual::run_tool, MaskError, Result, MAX_TEXT};
+use crate::{visual::run_tool, MaskError, Result};
 use flate2::{write::ZlibEncoder, Compression};
 use image::{DynamicImage, ImageFormat, ImageReader, Limits, RgbImage};
-use roxmltree::{Document, Node, ParsingOptions};
+use roxmltree::Node;
 use std::io::{Cursor, Write};
 use std::time::Instant;
 
@@ -18,6 +18,7 @@ type Points = (f64, f64);
 pub(super) fn render(
     data: &[u8],
     page: usize,
+    layout: Node<'_, '_>,
     deadline: Instant,
 ) -> Result<(RgbImage, Vec<Line>, Points)> {
     if page == 0 {
@@ -55,44 +56,11 @@ pub(super) fn render(
     else {
         return Err(MaskError("invalid PDF page raster"));
     };
-    let layout = run_tool(
-        "pdftotext",
-        &[
-            "-f",
-            &page,
-            "-l",
-            &page,
-            "-bbox-layout",
-            "-cropbox",
-            "-enc",
-            "UTF-8",
-            "-",
-            "-",
-        ],
-        data,
-        MAX_TEXT,
-        deadline,
-    )?;
-    let (lines, points) = native_layout(&layout, image.dimensions())?;
+    let (lines, points) = native_layout(layout, image.dimensions())?;
     Ok((image, lines, points))
 }
 
-fn native_layout(layout: &[u8], raster: (u32, u32)) -> Result<(Vec<Line>, Points)> {
-    let xml = std::str::from_utf8(layout).map_err(|_| INVALID_LAYOUT)?;
-    // Poppler emits an XHTML doctype. No external entity resolver is supplied.
-    let doc = Document::parse_with_options(
-        xml,
-        ParsingOptions {
-            allow_dtd: true,
-            ..ParsingOptions::default()
-        },
-    )
-    .map_err(|_| INVALID_LAYOUT)?;
-    let mut pages = doc.descendants().filter(|node| node.has_tag_name("page"));
-    let page = pages.next().ok_or(INVALID_LAYOUT)?;
-    if pages.next().is_some() {
-        return Err(INVALID_LAYOUT);
-    }
+fn native_layout(page: Node<'_, '_>, raster: (u32, u32)) -> Result<(Vec<Line>, Points)> {
     let (points, scale) = raster_geometry(
         (attribute(page, "width")?, attribute(page, "height")?),
         raster,
@@ -303,6 +271,15 @@ mod tests {
     use flate2::read::ZlibDecoder;
     use std::io::Read;
 
+    fn read_layout(xml: &[u8], raster: (u32, u32)) -> Result<(Vec<Line>, Points)> {
+        let doc = crate::visual::parse_layout(xml)?;
+        let page = doc
+            .descendants()
+            .find(|n| n.has_tag_name("page"))
+            .ok_or(INVALID_LAYOUT)?;
+        native_layout(page, raster)
+    }
+
     #[test]
     fn reads_rotated_layout_with_doctype_and_separate_lines() {
         let xml = r#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN"
@@ -316,7 +293,7 @@ mod tests {
                 <word xMin="10" yMin="20" xMax="30" yMax="40">別の行</word>
               </line></block></flow>
             </page></doc></body></html>"#;
-        let (lines, points) = native_layout(xml.as_bytes(), (1802, 2400)).unwrap();
+        let (lines, points) = read_layout(xml.as_bytes(), (1802, 2400)).unwrap();
         assert_eq!(points, (300.375, 400.25));
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0][0].text, "Ａ&Ｂ");
@@ -335,13 +312,13 @@ mod tests {
     #[test]
     fn allows_blank_native_layout_but_rejects_unmappable_words() {
         let page = br#"<page width="300" height="400"/>"#;
-        assert!(native_layout(page, (1800, 2400)).unwrap().0.is_empty());
-        assert!(native_layout(page, (1600, 2400)).is_err());
+        assert!(read_layout(page, (1800, 2400)).unwrap().0.is_empty());
+        assert!(read_layout(page, (1600, 2400)).is_err());
         assert!(raster_geometry((300.0, 299.99), (2400, 2400)).is_err());
         let layout = br#"<page width="300" height="400"><line>
             <word xMin="310" yMin="20" xMax="320" yMax="40">off-page</word>
             </line></page>"#;
-        assert!(native_layout(layout, (1800, 2400)).is_err());
+        assert!(read_layout(layout, (1800, 2400)).is_err());
     }
 
     #[test]

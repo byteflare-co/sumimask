@@ -477,3 +477,55 @@ def test_visual_file_type_must_match_mode(tmp_path):
     assert_failure(run_cli("-o", dst, src))
     assert_failure(run_cli("--whole-line", "-o", dst, src))
     assert list(tmp_path.iterdir()) == [src]
+
+
+@pytest.mark.parametrize("all_pages", [False, True])
+def test_pdf_check_keeps_tiny_native_text_and_omits_cropped_margin(all_pages):
+    stream = io.BytesIO()
+    doc = canvas.Canvas(stream, pagesize=(600, 600))
+    doc.setFont("Helvetica", 24)
+    doc.drawString(40, 550, "OutsideHidden")
+    doc.drawString(40, 375, "Visible content")
+    doc.setFont("Helvetica", 2)
+    doc.drawString(50, 275, EMAIL)
+    doc.showPage()
+    doc.save()
+    page = PdfReader(stream).pages[0]
+    page.cropbox.upper_right = (600, 490)
+    writer = PdfWriter()
+    writer.add_page(page)
+    output = io.BytesIO()
+    writer.write(output)
+    data = output.getvalue()
+    flags = ["--ocr-all"] if all_pages else []
+    probe = run_cli("-f", "pdf", "--check", "--report", *flags, data=data)
+    assert probe.returncode == 1 and not probe.stdout
+    assert json.loads(probe.stderr)["counts"]["EMAIL"] >= 1
+    extracted = run_cli("-f", "pdf", *flags, data=data)
+    assert extracted.returncode == 0
+    assert b"OutsideHidden" not in extracted.stdout
+    assert b"Visible content" in extracted.stdout
+    assert EMAIL.encode() not in extracted.stdout and b"[EMAIL]" in extracted.stdout
+
+
+def test_check_and_redaction_both_recognize_a_custom_field(tmp_path):
+    src = tmp_path / "form.png"
+    dst = tmp_path / "form-out.png"
+    sample(text="Member: AX7").save(src)
+    check = run_cli("--check", "--field", "Member", "--report", src)
+    assert check.returncode == 1 and not check.stdout
+    assert json.loads(check.stderr)["counts"] == {"CUSTOM": 1}
+    report(redact(src, dst, "--field", "Member"), "png", {"CUSTOM": 1})
+    with Image.open(dst) as image:
+        assert_solid(image, (470, 85, 560, 105))
+
+
+def test_pin_checks_and_active_output_refusal(tmp_path):
+    data = "暗証番号,passcode\n4567,1234\n".encode()
+    probe = run_cli("--strict", "--check", "--report", "-f", "csv", data=data)
+    assert probe.returncode == 1 and not probe.stdout
+    assert json.loads(probe.stderr)["counts"] == {"ID": 2}
+    for ext in ("html", "SVG"):
+        dst = tmp_path / f"result.{ext}"
+        assert_failure(run_cli("-o", dst, data=b"demo"))
+        assert not dst.exists()

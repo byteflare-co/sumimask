@@ -107,6 +107,7 @@ impl Projection {
 
 pub(super) fn find_hits(lines: &[Line], masker: &Masker, whole_line: bool) -> Result<Vec<Hit>> {
     let mut hits = Vec::new();
+    let mut pending = false;
     for line in lines {
         let mut spaced = Projection {
             text: String::new(),
@@ -117,6 +118,16 @@ pub(super) fn find_hits(lines: &[Line], masker: &Masker, whole_line: bool) -> Re
         }
 
         let mut matches = Vec::new();
+        if pending && !line.is_empty() {
+            matches.push((0..line.len(), "CUSTOM"));
+        }
+        pending = masker.custom_value_start(&spaced.text) == Some(spaced.text.len());
+        // A literal term may cross a field boundary or include punctuation.
+        if masker.has_terms() {
+            for (from, to, kind) in masker.spans(&spaced.text)? {
+                matches.push((spaced.word_range(from..to), kind));
+            }
+        }
         let mut start = 0;
         let mut kind = None;
         // Labels in forms often occupy a separate column without a colon.
@@ -266,11 +277,9 @@ fn collect_segment(
         return Ok(());
     }
 
-    let mut regular = BTreeMap::<&str, Vec<Range<usize>>>::new();
     let first_match = matches.len();
     for (from, to, kind) in masker.spans(text)? {
         let matched = spaced.word_range(start + from..start + to);
-        regular.entry(kind).or_default().push(matched.clone());
         matches.push((matched, kind));
     }
     if words.len() > 1 {
@@ -279,23 +288,27 @@ fn collect_segment(
             words: Vec::new(),
         };
         for word in &spaced.words[words.clone()] {
-            compact.push(&spaced.text[word.start.max(start)..word.end.min(end)], "");
+            let value = &spaced.text[word.start.max(start)..word.end.min(end)];
+            // Preserve a recognizable heading when compacting fragments.
+            let separator = if compact.text.len() <= 7
+                && matches!(
+                    compact.text.to_ascii_lowercase().as_str(),
+                    "contact" | "email" | "mail" | "ref" | "phone" | "tel"
+                )
+                && !value.starts_with(['@', '＠', '.', '．', '-', '+'])
+            {
+                " "
+            } else {
+                ""
+            };
+            compact.push(value, separator);
         }
         for (from, to, kind) in masker.spans(&compact.text)? {
             let relative = compact.word_range(from..to);
             let matched = words.start + relative.start..words.start + relative.end;
-            // A complete spaced match has clearer boundaries than a compact
-            // match that can absorb adjacent prose, especially around email.
-            let covered = matches!(kind, "EMAIL" | "NAME")
-                && regular.get(kind).is_some_and(|ranges| {
-                    let index = ranges.partition_point(|range| range.end <= matched.start);
-                    ranges
-                        .get(index)
-                        .is_some_and(|range| range.start < matched.end)
-                });
-            if !covered {
-                matches.push((matched, kind));
-            }
+            // A valid suffix must not suppress a longer match, e.g. when
+            // recognition splits an email's local part into two tokens.
+            matches.push((matched, kind));
         }
     }
     if let Some(kind) = field {
@@ -497,10 +510,25 @@ mod tests {
     }
 
     #[test]
-    fn complete_email_does_not_absorb_public_words() -> Result<()> {
-        let masker = Masker::new(&[], &[])?;
-        let words = line(&["Public", "q@example.invalid", "Notes"]);
-        assert_eq!(ranges(&words, &masker)?, [(10, 8, "EMAIL")]);
+    fn partial_email_and_terms_crossing_separators_are_fully_covered() -> Result<()> {
+        let masker = Masker::new(&["Alpha; Beta".into()], &[])?;
+        let words = line(&["Contact", "demo", "user@example.invalid"]);
+        assert_eq!(ranges(&words, &masker)?, [(10, 18, "EMAIL")]);
+        assert_eq!(
+            ranges(&line(&["Alpha;", "Beta"]), &masker)?,
+            [(0, 18, "CUSTOM")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn custom_label_value_on_the_next_line_is_hidden() -> Result<()> {
+        let m = Masker::new(&[], &["member_ref".into()])?;
+        let rows = [line(&["member_ref:"]), line(&["AX7"]), line(&["other"])];
+        let found = find_hits(&rows, &m, false)?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, "CUSTOM");
+        assert_eq!(found[0].rect, rows[1][0].rect);
         Ok(())
     }
 

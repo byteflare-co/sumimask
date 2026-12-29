@@ -181,3 +181,43 @@ fn masked_headers_do_not_gain_a_new_meaning_on_recheck() -> Result<()> {
     assert_eq!(checked.text, result.text);
     Ok(())
 }
+
+#[test]
+fn strict_codes_in_structured_fields() -> Result<()> {
+    let opts = Options {
+        strict: true,
+        ..Options::default()
+    };
+    for (fmt, input, expected) in [
+        (
+            "csv",
+            "暗証番号,door_code,OTP\n1234,4321,0789\n",
+            "暗証番号,door_code,OTP\n[ID],[ID],[ID]\n",
+        ),
+        (
+            "json",
+            r#"{"PIN":1234,"解錠コード":"1234"}"#,
+            r#"{"PIN":"[ID]","解錠コード":"[ID]"}"#,
+        ),
+    ] {
+        let r = mask_bytes(input.as_bytes(), fmt, &opts)?;
+        assert!(r.detected());
+        assert_eq!(r.text.trim(), expected.trim());
+        assert!(!mask_bytes(r.text.as_bytes(), fmt, &opts)?.detected());
+        assert!(!process(input, fmt)?.detected());
+    }
+    Ok(())
+}
+
+#[test]
+fn strict_placeholders_are_not_columns_on_a_second_pass() -> Result<()> {
+    let options = Options {
+        strict: true,
+        fields: vec!["url".into()],
+        ..Options::default()
+    };
+    let output = mask_bytes(b"https://example.org/path\nPublic\n", "csv", &options)?;
+    assert_eq!(output.text, "[URL]\nPublic\n");
+    assert!(!mask_bytes(output.text.as_bytes(), "csv", &options)?.detected());
+    Ok(())
+}

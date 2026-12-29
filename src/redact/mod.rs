@@ -50,6 +50,7 @@ pub fn redact_file(
     whole_line: bool,
 ) -> Result<RedactionReport> {
     let input = input.as_ref();
+    crate::cli::ensure_new(output.as_ref())?;
     let format = extension(input).ok_or(UNSUPPORTED)?;
     save_redacted(
         &read_path(input, MAX_INPUT)?,
@@ -130,8 +131,17 @@ pub fn redact_bytes(
         let pages = visual::pdf_page_count(&info)?;
         visual::check_languages(&options.lang, deadline)?;
         let mut pdf = pdf::Pdf::new();
-        for page in 1..=pages {
-            let (mut image, native, points) = pdf::render(data, page, deadline)?;
+        let layout = visual::cropped_layout(data, deadline)?;
+        let doc = visual::parse_layout(&layout)?;
+        let entries: Vec<_> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("page"))
+            .collect();
+        if entries.len() != pages {
+            return Err(GEOMETRY);
+        }
+        for (index, page) in entries.into_iter().enumerate() {
+            let (mut image, native, points) = pdf::render(data, index + 1, page, deadline)?;
             context.redact_page(&mut image, &native, &mut report)?;
             pdf.add(&image, points)?;
         }

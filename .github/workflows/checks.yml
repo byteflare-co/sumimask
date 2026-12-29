@@ -25,7 +25,7 @@ jobs:
       - name: Install local document tools and development dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y poppler-utils tesseract-ocr tesseract-ocr-eng
+          sudo apt-get install -y poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-jpn
           python -m pip install -r tests/requirements.txt
           rustup update stable --no-self-update
           rustup default stable
@@ -49,6 +49,28 @@ jobs:
           npm ci --ignore-scripts
           npm test
           npm pack
+      - name: Verify a PNG through the real Node and CLI interfaces
+        run: |
+          python - <<'PY'
+          import os
+          from PIL import Image, ImageDraw, ImageFont
+          image = Image.new("RGB", (1500, 360), "white")
+          ImageDraw.Draw(image).text((65, 60), "demo@example.org", fill="black", font=ImageFont.load_default(size=90))
+          image.save(os.path.join(os.environ["RUNNER_TEMP"], "demo.png"))
+          PY
+          target/debug/sumimask --redact --lang jpn+eng -o "$RUNNER_TEMP/cli.png" "$RUNNER_TEMP/demo.png"
+          cd typescript
+          node <<'JS'
+          const { redactFile } = require("@byteflare-co/sumimask");
+          const { readFileSync } = require("node:fs");
+          const assert = require("node:assert/strict");
+          const dir = process.env.RUNNER_TEMP;
+          redactFile(dir+"/demo.png", dir+"/node.png", { lang: "jpn+eng", binary: "../target/debug/sumimask" })
+            .then(report => {
+              assert.ok(report.counts.EMAIL);
+              assert.deepEqual(readFileSync(dir+"/cli.png"), readFileSync(dir+"/node.png"));
+            }).catch(() => { process.exitCode = 1; });
+          JS
       - name: Verify agent workflow
         run: |
           test -f .agents/skills/sumimask/SKILL.md

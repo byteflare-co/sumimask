@@ -11,6 +11,8 @@ $ printf '連絡先は demo@example.org、電話は 090-1234-5678 です。' | s
 
 **Review every result before sharing.** Rules and OCR can miss identifying details or hide ordinary text. An empty report does not prove anonymity. Choose `--redact` to create a visually blacked-out PNG or PDF. The original still contains the original information.
 
+See [detection coverage and Japan’s privacy law (Japanese)](PII.ja.md). No mode evaluates legal compliance, re-identification risk or whether the result qualifies as pseudonymized or anonymized information under Japanese law.
+
 ## Install
 
 Download an archive for your platform from [Releases](https://github.com/byteflare-co/sumimask/releases), verify its checksum, and put the extracted `sumimask` executable on your `PATH`. Or build the CLI with current stable Rust.
@@ -63,7 +65,7 @@ A match can cover more than the sensitive substring. A word box includes all its
 | HTML, HTM, XML | Text | Body text with inline runs joined. No attributes, scripts in HTML, or remote resource loading. XML also recognizes sensitive element names |
 | EML | Text | Decoded message body, preferring plain text. Headers, subject and attachments are excluded |
 | DOCX, PPTX, XLSX, ODT, ODP, ODS | Text | Body paragraphs, slides or table rows. Tables use the first nonempty row as headers. Notes, attachments, embedded pictures and formula cells are omitted |
-| PDF | Text | Each page's text layer. OCR is used for pages with no text. Use `--ocr-all` to read images on mixed pages, too |
+| PDF | Text | Each page's text layer. OCR is used for pages with no text. Use `--ocr-all` to include OCR on mixed pages. Exact duplicate lines are removed across the two sources, but spelling differences can cause repeats |
 | PNG, JPEG, JPG, TIFF, TIF, BMP, WebP | Text | OCR on a single image. No face, signature or barcode detection |
 
 Use `--format txt` for other **known plain-text** sources. Unknown file extensions, audio, video, legacy binary Office files, encrypted PDFs and general archives are unsupported. Do not force a structured or binary format through plain-text mode. Text defaults to UTF-8. For other supported encodings specify `--encoding shift_jis`, `utf-16le` or `utf-16be`.
@@ -123,7 +125,11 @@ const pdf = await maskFile("scan.pdf", { ocrAll: true, lang: "jpn+eng" });
 const report = await redactFile("scan.pdf", "share.pdf", { strict: true, lang: "jpn+eng" });
 ```
 
+Nearly square PDF pages can fail redaction if pixel rounding makes orientation ambiguous. In this case no new file is created.
+
 ## Rust
+
+Upgrading from 0.1.0? If you construct `Options` with all fields listed explicitly, add `strict: false` to keep the previous behavior. Struct update syntax with `..Default::default()` picks it up automatically.
 
 Add `sumimask = { git = "https://github.com/byteflare-co/sumimask", tag = "v0.2.0" }` to your dependencies.
 

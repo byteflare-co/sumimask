@@ -71,36 +71,36 @@ fn extract_pdf(data: &[u8], ocr_all: bool, lang: &str, deadline: Instant) -> Res
         deadline,
     )?;
     let pages = pdf_page_count(&info)?;
-    let native = if ocr_all {
-        String::new()
-    } else {
-        let bytes = run_tool(
-            "pdftotext",
-            &["-enc", "UTF-8", "-", "-"],
-            data,
-            MAX_TEXT + MAX_PAGES,
-            deadline,
-        )?;
-        String::from_utf8(bytes).map_err(|_| MaskError("invalid PDF text encoding"))?
-    };
-    let mut native_pages = if ocr_all {
-        None
-    } else {
-        Some(pdf_text_pages(&native, pages)?)
-    };
-
+    let layout = cropped_layout(data, deadline)?;
+    let native = pdf_text_pages(&layout, pages)?;
     let mut result = String::new();
-    for page in 1..=pages {
-        let native_page = native_pages
-            .as_mut()
-            .and_then(Iterator::next)
-            .unwrap_or("")
-            .trim();
-        if native_page.is_empty() {
-            let text = ocr_pdf_page(data, page, lang, deadline)?;
-            append_page(&mut result, &text)?;
-        } else {
-            append_page(&mut result, native_page)?;
+    for (index, page) in native.iter().enumerate() {
+        if !page.is_empty() {
+            append_page(&mut result, page)?;
+        }
+        if page.is_empty() || ocr_all {
+            let text = ocr_pdf_page(data, index + 1, lang, deadline)?;
+            // Keep repeated lines on the same page. Remove only as many
+            // exact matches as the native text already supplied.
+            let mut seen = std::collections::BTreeMap::new();
+            for line in page.lines() {
+                *seen.entry(line.trim()).or_insert(0usize) += 1;
+            }
+            let extra = text
+                .lines()
+                .filter(|line| {
+                    if let Some(count) = seen.get_mut(line.trim()).filter(|n| **n > 0) {
+                        *count -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !extra.trim().is_empty() {
+                append_page(&mut result, extra.trim())?;
+            }
         }
     }
     Ok(result)
@@ -122,12 +122,60 @@ pub(crate) fn pdf_page_count(info: &[u8]) -> Result<usize> {
         .ok_or(MaskError("invalid PDF page count or page limit exceeded"))
 }
 
-fn pdf_text_pages(text: &str, pages: usize) -> Result<impl Iterator<Item = &str>> {
-    // Poppler writes one form feed after every page, even when the page is empty.
-    if !text.ends_with('\x0c') || text.bytes().filter(|byte| *byte == b'\x0c').count() != pages {
-        return Err(MaskError("PDF text page count mismatch"));
+pub(crate) fn cropped_layout(data: &[u8], deadline: Instant) -> Result<Vec<u8>> {
+    // Poppler's plain text mode ignores -cropbox. Read only words from the
+    // cropped layout, never the XHTML document header or PDF metadata.
+    run_tool(
+        "pdftotext",
+        &["-bbox-layout", "-cropbox", "-enc", "UTF-8", "-", "-"],
+        data,
+        MAX_INPUT,
+        deadline,
+    )
+}
+
+pub(crate) fn parse_layout(layout: &[u8]) -> Result<roxmltree::Document<'_>> {
+    const INVALID: MaskError = MaskError("invalid PDF text layout");
+    let xml = std::str::from_utf8(layout).map_err(|_| INVALID)?;
+    let doc = roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            nodes_limit: 600_000,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| INVALID)?;
+    Ok(doc)
+}
+
+fn pdf_text_pages(layout: &[u8], pages: usize) -> Result<Vec<String>> {
+    const INVALID: MaskError = MaskError("invalid PDF text layout");
+    let doc = parse_layout(layout)?;
+    let mut result = Vec::with_capacity(pages);
+    for page in doc.descendants().filter(|n| n.has_tag_name("page")) {
+        if result.len() == pages {
+            return Err(INVALID);
+        }
+        let mut body = String::new();
+        for line in page.descendants().filter(|n| n.has_tag_name("line")) {
+            let mut sep = if body.is_empty() { "" } else { "\n" };
+            for word in line.children().filter(|n| n.has_tag_name("word")) {
+                let text = word.text().ok_or(INVALID)?;
+                if body.len() + sep.len() + text.len() > MAX_TEXT {
+                    return Err(TOOL_LIMIT);
+                }
+                body.push_str(sep);
+                body.push_str(text);
+                sep = " ";
+            }
+        }
+        result.push(body);
     }
-    Ok(text.split_terminator('\x0c'))
+    if result.len() != pages {
+        return Err(INVALID);
+    }
+    Ok(result)
 }
 
 fn ocr_pdf_page(data: &[u8], page: usize, lang: &str, deadline: Instant) -> Result<String> {
@@ -141,6 +189,7 @@ fn ocr_pdf_page(data: &[u8], page: usize, lang: &str, deadline: Instant) -> Resu
             "-l",
             &page,
             "-singlefile",
+            "-cropbox",
             "-scale-to",
             &side,
             "-gray",
@@ -555,12 +604,13 @@ mod tests {
 
     #[test]
     fn preserves_empty_pdf_pages_for_ocr() {
-        let pages: Vec<_> = pdf_text_pages("First page\n\x0c\x0cLast page\n\x0c", 3)
-            .unwrap()
-            .collect();
-        assert_eq!(pages, ["First page\n", "", "Last page\n"]);
-        assert!(pdf_text_pages("First page\n\x0c", 2).is_err());
-        assert!(pdf_text_pages("First page\n", 1).is_err());
+        let layout = b"<doc><page><line><word>First</word><word>page</word></line></page><page/><page><line><word>Last</word></line></page></doc>";
+        assert_eq!(
+            pdf_text_pages(layout, 3).unwrap(),
+            ["First page", "", "Last"]
+        );
+        assert!(pdf_text_pages(layout, 2).is_err());
+        assert!(pdf_text_pages(layout, 4).is_err());
     }
 
     #[test]
