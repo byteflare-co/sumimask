@@ -1,0 +1,147 @@
+# Sumimask
+
+[日本語](README.ja.md) · [Releases](https://github.com/byteflare-co/sumimask/releases) · [Agent skill](.agents/skills/sumimask/SKILL.md)
+
+Mask personal information on your own machine. One Rust engine powers a command, Python, TypeScript for Node.js, and an agent skill. No account, network service, or model download is needed for masking.
+
+```console
+$ printf '連絡先は demo@example.org、電話は 090-1234-5678 です。' | sumimask
+連絡先は [EMAIL]、電話は [PHONE] です。
+```
+
+**Review every result before sharing.** Rules and OCR can miss identifying details or hide ordinary text. An empty report does not prove anonymity. For documents and images, the result is **extracted text only**. Never share the original on the assumption that it was modified.
+
+## Install
+
+Download an archive for your platform from [Releases](https://github.com/byteflare-co/sumimask/releases), verify its checksum, and put the extracted `sumimask` executable on your `PATH`. Or build the CLI with current stable Rust.
+
+```sh
+cargo install --locked --git https://github.com/byteflare-co/sumimask --tag v0.1.0 sumimask
+sumimask --version
+```
+
+Python users can install the matching wheel from the release with `python -m pip install ./sumimask-…whl`. This includes the same command. To build from source with Python 3.11+ and Rust, run the following.
+
+```sh
+python -m pip install "git+https://github.com/byteflare-co/sumimask.git@v0.1.0"
+```
+
+PDF and image support uses trusted **local** executables on macOS and Linux. Install [Poppler](https://poppler.freedesktop.org/) for PDF and [Tesseract](https://tesseract-ocr.github.io/tessdoc/Command-Line-Usage.html) for OCR. Other formats run without them.
+
+```sh
+# Debian or Ubuntu
+sudo apt-get install poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-jpn
+# macOS with Homebrew
+brew install poppler tesseract tesseract-lang
+```
+
+## Choose an input
+
+| Input | Output | What is processed |
+| --- | --- | --- |
+| String, stdin, TXT, LOG, MD, Markdown, RST, SRT, VTT | Text | Text rules on the full string, including markup in Markdown |
+| CSV, TSV | Same delimiter | First row as headers, every cell, including quoted multiline values |
+| JSON, JSONL, NDJSON | JSON or JSON Lines | Keys, nested objects, arrays, strings and numbers |
+| YAML, YML, TOML | JSON | One document. Comments and presentation are discarded. YAML aliases and merge keys are rejected |
+| HTML, HTM, XML | Text | Body text with inline runs joined. No attributes, scripts in HTML, or remote resource loading. XML also recognizes sensitive element names |
+| EML | Text | Decoded message body, preferring plain text. Headers, subject and attachments are excluded |
+| DOCX, PPTX, XLSX, ODT, ODP, ODS | Text | Body paragraphs, slides or table rows. Tables use the first nonempty row as headers. Notes, attachments, embedded pictures and formula cells are omitted |
+| PDF | Text | Each page's text layer. OCR is used for pages with no text. Use `--ocr-all` to read images on mixed pages, too |
+| PNG, JPEG, JPG, TIFF, TIF, BMP, WebP | Text | OCR on a single image. No face, signature or barcode detection |
+
+Use `--format txt` for other **known plain-text** sources. Unknown file extensions, audio, video, legacy binary Office files, encrypted PDFs and general archives are unsupported. Do not force a structured or binary format through plain-text mode. Text defaults to UTF-8. For other supported encodings specify `--encoding shift_jis`, `utf-16le` or `utf-16be`.
+
+## Use the command
+
+```sh
+# Add a dataset-specific column. Only counts and warnings go to stderr.
+sumimask customers.csv --field member_ref -o masked.csv --report
+
+# Supply literal names or project identifiers, one per line in a local UTF-8 file.
+sumimask --format jsonl --terms-file terms.txt -o masked.jsonl < events.ndjson
+
+# OCR an entire Japanese and English document.
+sumimask scans.pdf --ocr-all --lang jpn+eng -o review.txt
+
+# Check in CI without printing any body.
+sumimask --check --report exported.json
+```
+
+Use `-o` for a new file. Existing paths are refused, including the original and symlinks. Without `-o` the body goes to stdout, so avoid shell redirection to an existing path. `--json` returns an envelope with `text`, `format`, `counts` and `warnings`. **It includes content.** `--report` sends just the last three fields to stderr. `--check` suppresses all body output and exits 1 for matches, 0 for none. Errors exit 2. A normal masking run exits 0 on success.
+
+## Python
+
+```python
+from sumimask import mask_bytes, mask_file, mask_text
+
+assert mask_text("Contact demo@example.org") == "Contact [EMAIL]"
+result = mask_bytes(b'{"member_ref":"A17","active":true}', "json", fields=["member_ref"])
+assert result.text == '{"member_ref":"[CUSTOM]","active":true}'
+assert result.counts == {"CUSTOM": 1}
+document = mask_file("letter.docx", terms=["Example Family"])
+```
+
+`mask_file` only reads its input. `mask_bytes` and `mask_file` return a `MaskResult` with text, output format, counts and warnings. Use `lang="jpn+eng"` and `ocr_all=True` for mixed PDFs. Processing errors raise `MaskError`.
+
+## TypeScript
+
+Use Node.js 20+ with the CLI on `PATH`, or pass a trusted executable path in `binary`. The [Node package](typescript/README.md) starts the local CLI with no shell. It has no runtime npm dependencies.
+
+```sh
+npm install https://github.com/byteflare-co/sumimask/releases/download/v0.1.0/byteflare-co-sumimask-0.1.0.tgz
+```
+
+```ts
+import { maskBytes, maskFile, maskText } from "@byteflare-co/sumimask";
+
+const text = await maskText("Call 090-1234-5678");
+const rows = await maskBytes(Buffer.from("name,plan\nExample,basic\n"), "csv");
+const pdf = await maskFile("scan.pdf", { ocrAll: true, lang: "jpn+eng" });
+```
+
+## Rust
+
+Add `sumimask = { git = "https://github.com/byteflare-co/sumimask", tag = "v0.1.0" }` to your dependencies.
+
+```rust
+use sumimask::{mask_text, mask_bytes, Options};
+
+fn main() -> sumimask::Result<()> {
+    assert_eq!(mask_text("demo@example.org")?, "[EMAIL]");
+    let options = Options { fields: vec!["member_ref".into()], ..Options::default() };
+    let output = mask_bytes(br#"{"member_ref":"A17"}"#, "json", &options)?;
+    assert!(output.detected());
+    Ok(())
+}
+```
+
+## Agent skill
+
+Install the CLI first. Copy [the sumimask directory](.agents/skills/sumimask) from this repository into your agent's skills directory, or unpack the skill release there. In a checkout the same skill is available under `.agents/skills`, `.codex/skills` and `.claude/skills`. For example, ask an agent to do the following.
+
+> Use $sumimask to mask contacts.csv into a new review.csv. Include the member_ref column. Report counts only and keep both files local.
+
+The skill uses file paths, a separate destination and a check pass. It instructs the agent to keep both bodies out of its conversation. Use neutral filenames and a private working directory.
+
+## Rules and limits
+
+- Built-in rules cover common email addresses, Japanese and international phone formats, Japanese postal codes and 12-digit personal number patterns, Luhn-valid payment card candidates, IPv4, IPv6, MAC addresses, and US SSN patterns. Full-width ASCII is handled. Names, addresses and dates of birth rely on context such as labels, Japanese honorifics or recognized field names. Use literal terms for unlabeled names. Matching is deterministic and has no reversible lookup table.
+- A sensitive field masks its entire value, even a nested object. Null and empty strings stay empty. Additional field names ignore case, width and punctuation. Long numeric scalars can become `[ID]`, including timestamps. Counts are replacements, not distinct people. The [rules](src/detect.rs) and [tests](tests/engine.rs) show examples.
+- Duplicate or colliding keys, ambiguous CSV quotation, row-width mismatches and formula-like spreadsheet cells can fail the whole operation. Output is intended as data. Avoid executing it as markup or code.
+- The byte limits are 32 MiB for files, 4 MiB for text or extracted bodies and 16 MiB for output text. Office archives allow 2,048 entries and 64 MiB expanded. Images allow 12 megapixels and 8,192 pixels per side. PDFs allow 32 pages. A blank or unreadable page can fail the entire input. OCR defaults to English. Document layout, hidden data and transcription fidelity are not guaranteed.
+- Use an isolated environment with memory, time and network limits when processing untrusted files. The library runs in the caller's process. It does not sandbox parsers or third-party executables. Review [security guidance](SECURITY.md) before deployment.
+
+## Development
+
+Use stable Rust, Python 3.11+ in a virtual environment, Node.js 20+, Poppler and English Tesseract. All test inputs are synthetic.
+
+```sh
+python -m pip install -r tests/requirements.txt
+cargo test --locked && cargo build --locked
+maturin build --locked -i python
+python -m pip install --force-reinstall target/wheels/*.whl
+python -m pytest -q tests
+(cd typescript && npm ci --ignore-scripts && npm test)
+```
+
+[MIT](LICENSE). Release archives include third-party license notices.

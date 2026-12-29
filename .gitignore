@@ -1,0 +1,35 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+.coverage
+.DS_Store
+/target/
+node_modules/
+*.so
+*.pyd
+
+# AI agent directories — ignore everything by default
+.agents/*
+.claude/*
+.codex/*
+
+# Whitelist: symlinks (.claude/skills, .codex/skills → .agents/skills)
+!.claude/skills
+!.codex/skills
+
+# Whitelist: skills directory
+!.agents/skills/
+.agents/skills/*
+
+# Whitelist: individual skills (add two lines per skill)
+# !.agents/skills/<name>/
+# !.agents/skills/<name>/**
+!.agents/skills/sumimask/
+!.agents/skills/sumimask/**
+*.tgz
+
+/python/sumimask/THIRD_PARTY.txt
