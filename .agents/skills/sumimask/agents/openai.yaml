@@ -1,0 +1,4 @@
+interface:
+  display_name: "Sumimask"
+  short_description: "Mask personal data in local files with Rust"
+  default_prompt: "Use $sumimask to mask this local file and report counts without showing the contents."
