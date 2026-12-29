@@ -26,12 +26,20 @@ const IP: &str = "IP";
 const SSN: &str = "SSN";
 const MAC: &str = "MAC";
 const CUSTOM: &str = "CUSTOM";
+const URL: &str = "URL";
+const ID: &str = "ID";
+const NUMBER: &str = "NUMBER";
+const HANDLE: &str = "HANDLE";
+const BASE_MARKERS: &str =
+    r"\[(?:EMAIL|PHONE|NAME|ADDRESS|DOB|POSTAL_CODE|CARD|MY_NUMBER|IP|ID|SSN|MAC|CUSTOM)\]";
 
 pub(crate) struct Masker {
     pub(crate) counts: BTreeMap<String, usize>,
     terms: Option<AhoCorasick>,
     fields: BTreeSet<String>,
+    max_field_len: usize,
     rules: &'static Rules,
+    strict: bool,
 }
 
 impl Masker {
@@ -78,9 +86,150 @@ impl Masker {
         Ok(Self {
             counts: BTreeMap::new(),
             terms,
+            max_field_len: fields.iter().map(String::len).max().unwrap_or(0),
             fields,
             rules,
+            strict: false,
         })
+    }
+
+    // Normalize each token once and stop when even the longest configured
+    // label cannot match. Long rows often contain thousands of spaces.
+    fn ends_in_custom_label(&self, prefix: &str) -> bool {
+        let mut suffix = String::new();
+        for word in prefix.split(label_boundary).rev().filter(|s| !s.is_empty()) {
+            if word.len() > 2048 {
+                break;
+            }
+            let key = self.rules.field_key(word);
+            if key.len() + suffix.len() > self.max_field_len {
+                break;
+            }
+            suffix.insert_str(0, &key);
+            if self.fields.contains(&suffix) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Position after a user-specified label, shared by extraction and redaction.
+    /// An empty remainder means the value is on the following recognized line.
+    pub(crate) fn custom_value_start(&self, line: &str) -> Option<usize> {
+        if self.fields.is_empty() {
+            return None;
+        }
+        let mut segment = 0;
+        for (pos, ch) in line
+            .char_indices()
+            .filter(|(_, c)| matches!(c, ':' | '：' | '=' | '＝' | ';' | '；' | '|' | '｜'))
+        {
+            if matches!(ch, ':' | '：' | '=' | '＝') {
+                let prefix = line[segment..pos].trim_end();
+                if self.ends_in_custom_label(prefix) {
+                    let rest = line[pos..].trim_start_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, ':' | '：' | '=' | '＝')
+                    });
+                    if rest
+                        .chars()
+                        .all(|ch| ch.is_whitespace() || ";；|｜".contains(ch))
+                    {
+                        return Some(line.len());
+                    }
+                    return Some(line.len() - rest.len());
+                }
+            }
+            segment = pos + ch.len_utf8();
+        }
+        if line.len() <= 2048 && self.field_kind(line) == Some(CUSTOM) {
+            return Some(line.len());
+        }
+        // An OCR engine can turn a gap between columns into a single space.
+        let start = line.trim_start();
+        let (label, rest) = start.split_once(char::is_whitespace)?;
+        (label.len() <= 2048 && self.field_kind(label) == Some(CUSTOM))
+            .then(|| line.len() - rest.trim_start().len())
+    }
+
+    pub(crate) fn pending_field(&self, line: &str) -> bool {
+        if self.fields.is_empty() {
+            return false;
+        }
+        let label =
+            line.trim_end_matches(|c: char| c.is_whitespace() || ":：=＝;；|｜".contains(c));
+        if label.len() == line.trim_end().len() {
+            return self.custom_value_start(line) == Some(line.len());
+        }
+        let key = label
+            .rsplit([';', '；', '|', '｜', ':', '：', '=', '＝'])
+            .next()
+            .unwrap_or("");
+        self.ends_in_custom_label(key)
+    }
+
+    pub(crate) fn ends_with_pending_field(&self, text: &str) -> bool {
+        !self.fields.is_empty()
+            && text
+                .trim_end()
+                .lines()
+                .next_back()
+                .is_some_and(|line| self.pending_field(line))
+    }
+
+    fn collect_fields(&self, text: &str, matches: &mut Vec<Span>, mut pending: bool) -> Result<()> {
+        let mut offset = 0;
+        // A pipe embedded in an identifier is data, e.g. "AX|B7".
+        let boundaries = text
+            .match_indices(['\n', ';', '；', '|', '｜'])
+            .filter(|(i, sep)| {
+                if *sep == "\n" {
+                    return true;
+                }
+                let right = &text[*i + sep.len()..];
+                let next = right
+                    .split(['\n', ';', '；', '|', '｜'])
+                    .next()
+                    .unwrap_or("");
+                let label = next
+                    .trim_start()
+                    .split([':', '：', '=', '＝'])
+                    .next()
+                    .unwrap_or("");
+                (right.starts_with(char::is_whitespace)
+                    && (matches!(*sep, ";" | "；") || text[..*i].ends_with(char::is_whitespace)))
+                    || (label.len() < next.trim_start().len()
+                        && label.chars().any(char::is_alphabetic))
+                    || self.custom_value_start(next).is_some()
+            })
+            .chain([(text.len(), "")]);
+        for (end, sep) in boundaries {
+            let line = text[offset..end].trim_end();
+            if !line.is_empty() {
+                let value_start = if pending {
+                    Some(line.len() - line.trim_start().len())
+                } else {
+                    self.custom_value_start(line)
+                };
+                pending = self.pending_field(line);
+                if let Some(start) = value_start.filter(|&s| s < line.len()) {
+                    let value = &line[start..];
+                    if value != "[CUSTOM]" {
+                        push_match(matches, offset, start, line.len(), CUSTOM, 0)?;
+                    }
+                }
+            }
+            offset = end + sep.len();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_terms(&self) -> bool {
+        self.terms.is_some()
+    }
+
+    pub(crate) fn with_strict(mut self, enabled: bool) -> Self {
+        self.strict = enabled;
+        self
     }
 
     pub(crate) fn field_kind(&self, key: &str) -> Option<&'static str> {
@@ -90,6 +239,55 @@ impl Masker {
         let key = self.rules.field_key(key);
         if self.fields.contains(&key) {
             return Some(CUSTOM);
+        }
+        if self.strict
+            && matches!(
+                key.as_str(),
+                "bookingnumber"
+                    | "bookingid"
+                    | "bookingreference"
+                    | "reservationnumber"
+                    | "reservationid"
+                    | "reservationcode"
+                    | "confirmationnumber"
+                    | "confirmationcode"
+                    | "trackingnumber"
+                    | "trackingid"
+                    | "trackingcode"
+                    | "memberid"
+                    | "membernumber"
+                    | "membershipid"
+                    | "membershipnumber"
+                    | "予約番号"
+                    | "予約コード"
+                    | "確認番号"
+                    | "確認コード"
+                    | "認証コード"
+                    | "追跡番号"
+                    | "会員番号"
+                    | "会員id"
+                    | "送り状番号"
+                    | "暗証番号"
+                    | "解錠コード"
+                    | "入室番号"
+                    | "入室コード"
+                    | "ドアコード"
+                    | "キーボックス"
+                    | "パスコード"
+                    | "アクセスコード"
+                    | "ワンタイムパスワード"
+                    | "認証番号"
+                    | "pin"
+                    | "pincode"
+                    | "passcode"
+                    | "doorcode"
+                    | "accesscode"
+                    | "keybox"
+                    | "verificationcode"
+                    | "otp"
+            )
+        {
+            return Some(ID);
         }
         Some(match key.as_str() {
             "ssn" | "socialsecuritynumber" => SSN,
@@ -104,7 +302,7 @@ impl Masker {
             | "nationalid"
             | "bankaccountnumber"
             | "口座番号"
-            | "iban" => "ID",
+            | "iban" => ID,
             "email"
             | "emailaddress"
             | "mailaddress"
@@ -172,20 +370,67 @@ impl Masker {
         *count = count.saturating_add(1);
     }
 
-    pub(crate) fn mask(&mut self, text: &str) -> Result<String> {
+    /// Half-open UTF-8 ranges in the original input, before width normalization.
+    pub(crate) fn spans(&self, text: &str) -> Result<Vec<(usize, usize, &'static str)>> {
+        self.spans_with_pending(text, false)
+    }
+
+    pub(crate) fn spans_with_pending(
+        &self,
+        text: &str,
+        pending: bool,
+    ) -> Result<Vec<(usize, usize, &'static str)>> {
         if text.len() > MAX_TEXT {
             return Err(MaskError("text exceeds byte limit"));
         }
         let folded = fold_width(text);
         let mut matches = Vec::new();
-        let mut start = 0;
-        for protected in self.rules.protected.find_iter(&folded) {
-            self.collect(&folded[start..protected.start()], start, &mut matches)?;
-            start = protected.end();
+        // A URL can start inside another identifier (including an email
+        // address). Detect both on the original input before merging spans.
+        if !self.fields.is_empty() {
+            self.collect_fields(&folded, &mut matches, pending)?;
         }
-        self.collect(&folded[start..], start, &mut matches)?;
+        self.collect_unprotected(&folded, 0, &mut matches)?;
+        if self.strict {
+            for url in self.rules.url.find_iter(&folded) {
+                let value = trim_url(url.as_str());
+                if ascii_word_start(&folded, url.start())
+                    && !folded[..url.start()].ends_with(['@', '.'])
+                    && valid_url(value)
+                {
+                    push_match(
+                        &mut matches,
+                        0,
+                        url.start(),
+                        url.start() + value.len(),
+                        URL,
+                        0,
+                    )?;
+                }
+            }
+        }
+        Self::original_ranges(text, folded, matches)
+    }
+
+    pub(crate) fn term_spans(&self, text: &str) -> Result<Vec<(usize, usize, &'static str)>> {
+        let Some(terms) = &self.terms else {
+            return Ok(vec![]);
+        };
+        let folded = fold_width(text);
+        let mut matches = Vec::new();
+        for found in terms.find_overlapping_iter(folded.as_ref()) {
+            push_match(&mut matches, 0, found.start(), found.end(), CUSTOM, 0)?;
+        }
+        Self::original_ranges(text, folded, matches)
+    }
+
+    fn original_ranges(
+        text: &str,
+        folded: Cow<'_, str>,
+        mut matches: Vec<Span>,
+    ) -> Result<Vec<(usize, usize, &'static str)>> {
         if matches.is_empty() {
-            return Ok(text.to_owned());
+            return Ok(Vec::new());
         }
 
         matches.sort_unstable_by_key(|span| span.start);
@@ -205,62 +450,205 @@ impl Masker {
             }
         }
 
+        if merged.len() > MAX_MATCHES {
+            return Err(MaskError("too many matches"));
+        }
         let width_changed = matches!(folded, Cow::Owned(_));
         let mut cursor = 0;
         let mut original = 0;
-        let mut output = String::with_capacity(text.len());
-        for span in &merged {
-            let unchanged = &folded[cursor..span.start];
-            let next = original + original_len(&text[original..], unchanged, width_changed);
-            output.push_str(&text[original..next]);
-            let removed = &folded[span.start..span.end];
-            original = next + original_len(&text[next..], removed, width_changed);
-            output.push('[');
-            output.push_str(span.kind);
-            output.push(']');
+        let mut ranges = Vec::with_capacity(merged.len());
+        for span in merged {
+            let plain = &folded[cursor..span.start];
+            let start = original + original_len(&text[original..], plain, width_changed);
+            let value = &folded[span.start..span.end];
+            original = start + original_len(&text[start..], value, width_changed);
+            ranges.push((start, original, span.kind));
             cursor = span.end;
         }
-        output.push_str(&text[original..]);
+        Ok(ranges)
+    }
+
+    pub(crate) fn mask(&mut self, text: &str) -> Result<String> {
+        self.mask_with_pending(text, false)
+    }
+
+    pub(crate) fn mask_with_pending(&mut self, text: &str, pending: bool) -> Result<String> {
+        let ranges = self.spans_with_pending(text, pending)?;
+        if ranges.is_empty() {
+            return Ok(text.to_owned());
+        }
+        let mut masked = self.mask_ranges(text, ranges)?;
+        // A replacement can expose a new boundary next to a number or IP.
+        // Limit repeat scans and never return a still-changing strict result.
+        if self.strict {
+            for _ in 0..3 {
+                let next = self.spans(&masked)?;
+                if next.is_empty() {
+                    return Ok(masked);
+                }
+                masked = self.mask_ranges(&masked, next)?;
+            }
+            if !self.spans(&masked)?.is_empty() {
+                return Err(MaskError("strict masking did not stabilize"));
+            }
+        }
+        Ok(masked)
+    }
+
+    /// Apply the union when two views describe overlapping parts of one value.
+    pub(crate) fn mask_ranges(
+        &mut self,
+        text: &str,
+        mut ranges: Vec<(usize, usize, &'static str)>,
+    ) -> Result<String> {
+        ranges.sort_by_key(|range| range.0);
+        let mut count = 0;
+        let mut output = String::with_capacity(text.len().min(MAX_TEXT));
+        let mut cursor = 0;
+        for (start, end, kind) in ranges {
+            if start < cursor {
+                cursor = cursor.max(end);
+                continue;
+            }
+            count += 1;
+            if count > MAX_MATCHES {
+                return Err(MaskError("too many matches"));
+            }
+            output.push_str(&text[cursor..start]);
+            output.push('[');
+            output.push_str(kind);
+            output.push(']');
+            self.record(kind);
+            cursor = end;
+        }
+        output.push_str(&text[cursor..]);
         if output.len() > MAX_OUTPUT {
             return Err(MaskError("masked text exceeds byte limit"));
         }
-        for span in merged {
-            self.record(span.kind);
-        }
         Ok(output)
+    }
+
+    fn collect_unprotected(
+        &self,
+        text: &str,
+        offset: usize,
+        matches: &mut Vec<Span>,
+    ) -> Result<()> {
+        let mut start = 0;
+        let protected = if self.strict {
+            &self.rules.strict_protected
+        } else {
+            &self.rules.protected
+        };
+        for protected in protected.find_iter(text) {
+            self.collect(&text[start..protected.start()], offset + start, matches)?;
+            start = protected.end();
+        }
+        self.collect(&text[start..], offset + start, matches)
     }
 
     fn collect(&self, text: &str, offset: usize, matches: &mut Vec<Span>) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
-        for (priority, rule) in self.rules.detectors.iter().enumerate() {
+        let strict = if self.strict {
+            &self.rules.strict[..]
+        } else {
+            &[]
+        };
+        // Find the next label independently: a name must not consume the
+        // beginning of "Last name:" in a row of labelled values.
+        let mut labels = self
+            .rules
+            .name_label
+            .find_iter(text)
+            .filter(|label| {
+                !text.as_bytes()[label.start()].is_ascii() || ascii_word_start(text, label.start())
+            })
+            .peekable();
+        while let Some(label) = labels.next() {
+            let after = label.end();
+            let until = labels.peek().map_or(text.len(), |next| next.start());
+            if let Some(value) = self.rules.name_value.find(&text[after..until]) {
+                let mut end = after + value.end();
+                if let Some((prefix, last)) = value.as_str().rsplit_once(char::is_whitespace) {
+                    if text[end..].starts_with(|c: char| c.is_ascii_digit())
+                        || (text[end..].starts_with([':', '='])
+                            && (self.field_kind(last).is_some()
+                                || last.to_ascii_lowercase().ends_with("name")))
+                    {
+                        end = after + prefix.trim_end_matches([',', ' ', '\t']).len();
+                    }
+                }
+                if let Some(reading) = self.rules.name_reading.find(&text[end..]) {
+                    end += reading.end();
+                }
+                if end > after && valid_name(text, after, end) {
+                    push_match(matches, offset, after, end, NAME, 1)?;
+                }
+            }
+        }
+        for (priority, rule) in self.rules.detectors.iter().chain(strict).enumerate() {
             if rule.capture {
                 for captures in rule.pattern.captures_iter(text) {
                     if let Some(value) = captures.name("value") {
                         let label_start =
                             captures.get(0).map_or(value.start(), |label| label.start());
-                        let end = value.start() + value.as_str().trim_end().len();
+                        let mut end = value.start() + value.as_str().trim_end().len();
+                        // Never discard a labelled name because the next token
+                        // was only the alphabetic prefix of a reference number.
+                        if rule.kind == NAME
+                            && text[end..].starts_with(|c: char| c.is_ascii_digit())
+                        {
+                            if let Some((prefix, _)) =
+                                value.as_str().rsplit_once(char::is_whitespace)
+                            {
+                                end =
+                                    value.start() + prefix.trim_end_matches([',', ' ', '\t']).len();
+                            }
+                        }
                         if (label_start == value.start()
                             || !text.as_bytes()[label_start].is_ascii()
                             || ascii_word_start(text, label_start))
                             && (rule.valid)(text, value.start(), end)
                         {
                             push_match(matches, offset, value.start(), end, rule.kind, priority)?;
+                        } else if rule.kind == NAME && label_start == value.start() {
+                            // A long organization name can consume the left half of
+                            // the honorific pattern. Keep the separate surname.
+                            if let Some((_, surname)) =
+                                text[value.start()..end].rsplit_once(char::is_whitespace)
+                            {
+                                let start = end - surname.len();
+                                if !surname.is_empty() && (rule.valid)(text, start, end) {
+                                    push_match(matches, offset, start, end, NAME, priority)?;
+                                }
+                            }
                         }
                     }
                 }
             } else {
-                for value in rule.pattern.find_iter(text) {
+                let mut next = 0;
+                while let Some(value) = rule.pattern.find_at(text, next) {
+                    next = value.end();
                     if (rule.valid)(text, value.start(), value.end()) {
-                        push_match(
-                            matches,
-                            offset,
-                            value.start(),
-                            value.end(),
-                            rule.kind,
-                            priority,
-                        )?;
+                        let mut from = value.start();
+                        if rule.kind == EMAIL {
+                            if value.as_str().starts_with(['|', '\'', '*', '_', '-'])
+                                && matches
+                                    .last()
+                                    .is_some_and(|p| p.kind == EMAIL && p.end == offset + from)
+                            {
+                                from += 1;
+                            } else if let Some((prefix, _)) = value.as_str().rsplit_once("...") {
+                                from += prefix.len() + 3;
+                            }
+                        }
+                        push_match(matches, offset, from, value.end(), rule.kind, priority)?;
+                    } else if matches!(rule.kind, PHONE | IP | CARD | MY_NUMBER) {
+                        // A rejected candidate can straddle a timestamp and
+                        // the start of a valid value. These patterns begin in ASCII.
+                        next = value.start() + 1;
                     }
                 }
             }
@@ -273,7 +661,7 @@ impl Masker {
                     value.start(),
                     value.end(),
                     CUSTOM,
-                    self.rules.detectors.len(),
+                    self.rules.detectors.len() + strict.len(),
                 )?;
             }
         }
@@ -296,7 +684,7 @@ fn push_match(
     kind: &'static str,
     priority: usize,
 ) -> Result<()> {
-    if matches.len() >= MAX_MATCHES {
+    if matches.len() >= MAX_MATCHES * 4 {
         return Err(MaskError("too many matches"));
     }
     matches.push(Span {
@@ -317,16 +705,19 @@ fn canonical_field(field: &str) -> String {
 }
 
 fn fold_width(text: &str) -> Cow<'_, str> {
-    if !text
-        .chars()
-        .any(|ch| matches!(ch, '\u{3000}' | '\u{ff01}'..='\u{ff5e}'))
-    {
+    if !text.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{3000}' | '\u{ff01}'..='\u{ff5e}' | '‐' | '‑' | '‒' | '–' | '−'
+        )
+    }) {
         return Cow::Borrowed(text);
     }
     Cow::Owned(
         text.chars()
             .map(|ch| match ch {
-                '\u{3000}' => ' ',
+                '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{3000}' => ' ',
+                '‐' | '‑' | '‒' | '–' | '−' => '-',
                 '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
                 _ => ch,
             })
@@ -353,7 +744,13 @@ struct Rule {
 
 struct Rules {
     protected: Regex,
+    strict_protected: Regex,
+    name_label: Regex,
+    name_value: Regex,
+    name_reading: Regex,
     detectors: Vec<Rule>,
+    strict: Vec<Rule>,
+    url: Regex,
 }
 
 static RULES: OnceLock<Result<Rules>> = OnceLock::new();
@@ -363,7 +760,7 @@ impl Rules {
         // A masked header only matches an explicitly selected, literal
         // marker. Otherwise a second pass could treat "[EMAIL]" as "email".
         if self
-            .protected
+            .strict_protected
             .find(key)
             .is_some_and(|span| span.range() == (0..key.len()))
         {
@@ -398,16 +795,16 @@ impl Rules {
             valid_date,
         )?;
         rule(
+            DOB,
+            r"(?i:date[ _-]*of[ _-]*birth|birth[ _-]*date|birthday|dob|生年月日|誕生日)[ \t]{0,8}(?:[:=]|は)[ \t]{0,8}(?P<value>(?:明治|大正|昭和|平成|令和)[ \t]*(?:元|[0-9]{1,2})[ \t]*年[ \t]*[0-9]{1,2}[ \t]*月[ \t]*[0-9]{1,2}[ \t]*日|(?i:[MTSHR])[0-9]{1,2}[./-][0-9]{1,2}[./-][0-9]{1,2}|(?i:(?:[0-9]{1,2}[ \t]+)?(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?[ \t]+(?:[0-9]{1,2}(?:st|nd|rd|th)?,?[ \t]+)?[0-9]{4}))",
+            true,
+            |_, _, _| true,
+        )?;
+        rule(
             ADDRESS,
             r"(?i:(?:(?:home|street|shipping|billing)[ _-]*)?address|ご住所|現住所|住所|所在地)[ \t]{0,8}(?:[:=]|は)[ \t]{0,8}(?P<value>[^ \t\r\n;；。!?、「」\[\]{}<>|][^\t\r\n;；。!?、「」\[\]{}<>|]{0,255})",
             true,
             valid_address,
-        )?;
-        rule(
-            NAME,
-            r"(?i:(?:(?:full|first|last|given|family|customer|legal)[ _-]*)?name|氏名|姓名|お名前|名前)[ \t]{0,8}(?:[:=]|は)[ \t]{0,8}(?P<value>[\p{Han}\p{Hiragana}\p{Katakana}々ー]{1,16}(?:[ \t・][\p{Han}\p{Hiragana}\p{Katakana}々ー]{1,16}){0,3}|[A-Za-z][A-Za-z'’-]{0,39}(?:[ \t]{1,4}[A-Z][A-Za-z'’-]{0,39}){0,4})",
-            true,
-            valid_name,
         )?;
         rule(
             CARD,
@@ -435,7 +832,7 @@ impl Rules {
         )?;
         rule(
             PHONE,
-            r"(?:0[5789]0|\(0[5789]0\))[ -]?[0-9]{4}[ -]?[0-9]{4}|(?:0120|\(0120\)|0800|\(0800\)|0570|\(0570\))[ -]?[0-9]{3}[ -]?[0-9]{3,4}|(?:0[36]|\(0[36]\))[ -]?[0-9]{4}[ -]?[0-9]{4}|(?:0[1-9][0-9]{0,3}[ -]|\(0[1-9][0-9]{0,3}\)[ -]?)[0-9]{1,4}[ -][0-9]{4}|0[1-9][0-9]{8}",
+            r"0[1-9][0-9]{0,3}\([0-9]{1,4}\)[0-9]{4}|0[5789]0ー[0-9]{4}ー[0-9]{4}|(?:0[5789]0|\(0[5789]0\))[ -]?[0-9]{4}[ -]?[0-9]{4}|(?:0120|\(0120\)|0800|\(0800\)|0570|\(0570\))[ -]?[0-9]{3}[ -]?[0-9]{3,4}|(?:0[36]|\(0[36]\))[ -]?[0-9]{4}[ -]?[0-9]{4}|(?:0[1-9][0-9]{0,3}[ -]|\(0[1-9][0-9]{0,3}\)[ -]?)[0-9]{1,4}[ -][0-9]{4}|0[1-9][0-9]{8}",
             false,
             valid_domestic,
         )?;
@@ -459,7 +856,7 @@ impl Rules {
         )?;
         rule(
             ADDRESS,
-            r"(?:東京都|北海道|(?:大阪|京都)府|[\p{Han}]{2,3}県)[\p{Han}\p{Katakana}\p{Hiragana}ー]{1,24}(?:市|区|郡|町|村)[\p{Han}\p{Katakana}\p{Hiragana}ー]{0,24}[0-9]{1,5}(?:[-−丁目番号のー0-9]{1,20})?",
+            r"(?:東京都|北海道|(?:大阪|京都)府|[\p{Han}]{2,3}県)[\p{Han}\p{Katakana}\p{Hiragana}ー]{1,24}(?:市|区|郡|町|村)[\p{Han}\p{Katakana}\p{Hiragana}ー]{0,24}[0-9]{1,5}(?:[-−丁目番地号のー0-9]{1,20})?",
             false,
             valid_address,
         )?;
@@ -477,21 +874,101 @@ impl Rules {
         )?;
         rule(
             NAME,
-            r"(?P<value>[\p{Han}々]{1,4}[ \t][\p{Han}々]{1,4}|[\p{Han}々]{2,6})(?:様|さま|さん|氏)",
+            r"(?P<value>[\p{Han}々]{1,4}[ \t]+[\p{Han}々]{1,4}|[\p{Han}々]{2,6})[ \t]*(?:様|さま|さん|氏)",
             true,
             valid_honorific,
         )?;
         rule(
             NAME,
-            r"(?:Mr\.?|Mrs\.?|Ms\.?|Miss|Dr\.)[ \t]{1,4}(?P<value>[A-Z][A-Za-z'’-]{1,39}(?:[ \t][A-Z][A-Za-z'’-]{1,39}){0,2})",
+            r"(?:Mr\.?|Mrs\.?|Ms\.?|Miss|Dr\.|Prof\.)[ \t]+(?P<value>(?:\p{Lu}\.|\p{Lu}[\p{Latin}\p{M}'’-]+)(?:[ \t]+(?:\p{Lu}\.|\p{Lu}[\p{Latin}\p{M}'’-]+|de|del|van|von|la)){0,5})",
+            true,
+            valid_name,
+        )?;
+        let mut strict = Vec::new();
+        let mut rule = |kind, pattern, capture, valid| -> Result<()> {
+            strict.push(Rule {
+                pattern: compile(pattern)?,
+                kind,
+                capture,
+                valid,
+            });
+            Ok(())
+        };
+        rule(
+            ID,
+            r"(?ix)(?:
+                (?:(?:booking|reservation|confirmation|tracking|membership|member|loyalty)
+                    [\x20_-]*(?:number|code|no|id|ref(?:erence)?(?:[\x20_-]*number)?)\b\.?
+                    |(?:booking|reservation|confirmation|tracking|member(?:ship)?)[\x20\t]*\#)
+                |(?:予約|確認|認証|追跡|配送|荷物|会員|メンバー)(?:番号|コード|ID|No\b\.?)
+                |お問い合わせ番号|伝票番号|送り状番号)
+                [\x20\t]*(?:[:=\#は][\x20\t]*)?
+                (?P<value>[A-Za-z0-9]+(?:[-_‐‑−][A-Za-z0-9]+)*)",
+            true,
+            valid_labeled_id,
+        )?;
+        rule(
+            ID,
+            r"(?i:暗証番号|解錠コード|入室番号|入室コード|ドアコード|キーボックス|パスコード|アクセスコード|ワンタイムパスワード|認証番号|PIN(?:\x20*code)?|passcode|door\x20*code|access\x20*code|key\x20*box|verification\x20*code|OTP)[ \t]{0,10}(?:(?:[:=はが]|is)[ \t]{0,10})?(?P<value>[#*]?[A-Za-z0-9_-]{3,32}[#*]?)",
+            true,
+            valid_labeled_id,
+        )?;
+        rule(ID, r"[A-Za-z0-9]{8,}", false, |t, a, b| {
+            t[a..b].bytes().any(|c| c.is_ascii_digit())
+                && t[a..b].bytes().any(|c| c.is_ascii_alphabetic())
+        })?;
+        rule(
+            HANDLE,
+            r"@[A-Za-z0-9_]+(?:[.-][A-Za-z0-9_]+)*",
+            false,
+            valid_handle,
+        )?;
+        rule(
+            PHONE,
+            r"\+(?:\([0-9]+\)|[0-9]+)(?:[ \t\p{Zs}.‐‑‒–−-]*(?:\([0-9]+\)|[0-9]+))*",
+            false,
+            |text, start, end| text[start..end].bytes().filter(u8::is_ascii_digit).count() >= 8,
+        )?;
+        rule(
+            NUMBER,
+            r"(?:\([0-9]+\)|[0-9]+)(?:[ \t\p{Zs}‐‑‒–−-]+(?:\([0-9]+\)|[0-9]+))+",
+            false,
+            |text, start, end| {
+                let value = &text[start..end];
+                value.bytes().filter(u8::is_ascii_digit).count() >= 8
+                    && !(value.bytes().all(|ch| ch.is_ascii_digit() || ch == b'-')
+                        && value.bytes().filter(|&ch| ch == b'-').count() == 2
+                        && valid_date(text, start, end))
+            },
+        )?;
+        rule(NUMBER, r"[0-9]{5,}", false, |_, _, _| true)?;
+        rule(
+            NAME,
+            r"(?P<value>(?:[\p{Han}々\p{Katakana}ー]{1,12}|\p{Hiragana}{2,8})[ \t・]+(?:[\p{Han}々\p{Katakana}ー]{1,12}|\p{Hiragana}{2,8})|[\p{Han}々\p{Katakana}ー]{2,12})[ \t]*(?:様|さま|さん|氏|殿|先生|君|くん|ちゃん)",
+            true,
+            valid_strict_honorific,
+        )?;
+        rule(
+            NAME,
+            r"(?i:Mr\.?|Mrs\.?|Ms\.?|Mx\.?|Miss|Dr\.?|Prof\.?)[ \t]+(?P<value>(?:[A-Z]\.|[A-Z][A-Za-z'’-]+)(?:[ \t]+(?:[A-Z]\.|[A-Z][A-Za-z'’-]+)){0,3})",
             true,
             valid_name,
         )?;
         Ok(Self {
-            protected: compile(
-                r"\[(?:EMAIL|PHONE|NAME|ADDRESS|DOB|POSTAL_CODE|CARD|MY_NUMBER|IP|ID|SSN|MAC|CUSTOM)\]",
+            protected: compile(BASE_MARKERS)?,
+            name_label: compile(
+                r"(?i:(?:(?:full|first|last|given|family|customer|guest|legal|contact|sur|nick)[ _-]*)?name|氏名(?:\(漢字\))?|姓名|お名前|名前|フリガナ|ふりがな|顧客名|担当者名)[ \t]{0,8}(?:[:=]|は)[ \t]{0,8}",
             )?,
+            name_reading: compile(r"^[ \t]*[(（][\p{Hiragana}\p{Katakana}ーｰﾞﾟ・ \t]+[)）]")?,
+            name_value: compile(
+                r"^(?:[\p{Han}\p{Hiragana}\p{Katakana}々ーｰﾞﾟ]+(?:[ \t・]+[\p{Han}\p{Hiragana}\p{Katakana}々ーｰﾞﾟ]+){0,3}|(?:\p{Latin}\.|\p{Latin}[\p{Latin}\p{M}'’-]*)(?:(?:,[ \t]*|[ \t]+)(?:\p{Latin}\.|\p{Latin}[\p{Latin}\p{M}'’-]*))*)",
+            )?,
+            strict_protected: compile(&format!(r"{BASE_MARKERS}|\[(?:URL|NUMBER|HANDLE)\]"))?,
             detectors,
+            strict,
+            url: compile(
+                r#"(?i:https?://|www\.|(?:[a-z0-9-]+\.)+[a-z]{2,20}(?::[0-9]+)?[/?])[^\s\p{Cc}<>"`\\、。，．！？；：「」『』【】〈〉《》（）]+"#,
+            )?,
         })
     }
 }
@@ -500,9 +977,107 @@ fn compile(pattern: &str) -> Result<Regex> {
     Regex::new(pattern).map_err(|_| MaskError("could not build detection rules"))
 }
 
+fn trim_url(value: &str) -> &str {
+    let mut parentheses = 0;
+    let mut brackets = 0;
+    let mut braces = 0;
+    let end = value.bytes().position(|ch| {
+        let (balance, delta) = match ch {
+            b'(' => (&mut parentheses, 1),
+            b')' => (&mut parentheses, -1),
+            b'[' => (&mut brackets, 1),
+            b']' => (&mut brackets, -1),
+            b'{' => (&mut braces, 1),
+            b'}' => (&mut braces, -1),
+            _ => return false,
+        };
+        *balance += delta;
+        *balance < 0
+    });
+    value[..end.unwrap_or(value.len())].trim_end_matches(['.', ',', ';', ':', '!', '?', '\''])
+}
+
+fn valid_url(value: &str) -> bool {
+    let (has_scheme, address) = match value.split_once("://") {
+        Some((scheme, address))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            (true, address)
+        }
+        _ => (false, value),
+    };
+    let authority = address.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if let Some((host, port)) = host_port
+        .strip_prefix('[')
+        .and_then(|host| host.split_once(']'))
+    {
+        return has_scheme
+            && host.parse::<Ipv6Addr>().is_ok()
+            && (port.is_empty() || port.strip_prefix(':').is_some_and(valid_url_port));
+    }
+    let host = match host_port.split_once(':') {
+        Some((host, port)) if valid_url_port(port) => host,
+        Some(_) => return false,
+        None => host_port,
+    };
+    if !has_scheme && !host.contains('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|ch| ch.is_alphanumeric() || ch == '-')
+    })
+}
+
+fn valid_url_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|ch| ch.is_ascii_digit())
+}
+
+fn valid_labeled_id(text: &str, start: usize, end: usize) -> bool {
+    let value = &text[start..end];
+    value.bytes().any(|ch| ch.is_ascii_digit())
+        || (value.len() >= 3 && value.bytes().all(|ch| !ch.is_ascii_lowercase()))
+}
+
+fn valid_handle(text: &str, start: usize, end: usize) -> bool {
+    let before = text.as_bytes().get(start.wrapping_sub(1)).copied();
+    !before.is_some_and(|ch| ch.is_ascii_alphanumeric() || b".!#$%'*+^_@{|}~-".contains(&ch))
+        && !text[end..].starts_with('@')
+}
+
+fn valid_strict_honorific(text: &str, start: usize, end: usize) -> bool {
+    valid_honorific(text, start, end)
+        && !matches!(
+            &text[start..end],
+            "皆様"
+                | "お客様"
+                | "先生"
+                | "お父"
+                | "お母"
+                | "お兄"
+                | "お姉"
+                | "ご担当者"
+                | "お客"
+                | "サポート"
+                | "スタッフ"
+                | "ユーザー"
+                | "オーナー"
+        )
+        && !text[..start].ends_with(['御', '々'])
+}
+
 fn valid_address(text: &str, start: usize, end: usize) -> bool {
     let value = &text[start..end];
     !value.is_empty() && value.parse::<Ipv4Addr>().is_err() && value.parse::<Ipv6Addr>().is_err()
+}
+
+pub(crate) fn label_boundary(ch: char) -> bool {
+    ch.is_whitespace() || ",，、。(（[【「『“\"'".contains(ch)
 }
 
 fn ascii_word_start(text: &str, start: usize) -> bool {
@@ -518,6 +1093,10 @@ fn valid_name(text: &str, _start: usize, end: usize) -> bool {
 }
 
 fn valid_honorific(text: &str, start: usize, end: usize) -> bool {
+    let suffix = text[end..].trim_start();
+    if suffix.starts_with("氏名") || suffix.starts_with("様式") {
+        return false;
+    }
     let preceding = text[..start].chars().next_back();
     let value = &text[start..end];
     !matches!(
@@ -533,13 +1112,18 @@ fn valid_email(text: &str, start: usize, end: usize) -> bool {
     };
     let before = text.as_bytes().get(start.wrapping_sub(1)).copied();
     let after = &text.as_bytes()[end..];
-    !before.is_some_and(|ch| ch.is_ascii_alphanumeric() || b".!#$%'*+^_@{|}~-".contains(&ch))
+    (!before.is_some_and(|ch| ch.is_ascii_alphanumeric() || b".!#$%'*+^_@{|}~-".contains(&ch))
+        || local.starts_with(['|', '\'', '*', '_', '-'])
+        || text[..start].ends_with("..."))
         && !after
             .first()
-            .is_some_and(|ch| ch.is_ascii_alphanumeric() || b"-_@".contains(ch))
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || *ch == b'@')
         && !(after.first() == Some(&b'.') && after.get(1).is_some_and(u8::is_ascii_alphanumeric))
         && !local.ends_with('.')
-        && !local.contains("..")
+        && (!local.contains("..")
+            || local
+                .rsplit_once("...")
+                .is_some_and(|(_, s)| !s.is_empty() && !s.contains("..")))
         && domain.len() <= 253
         && domain.split('.').all(|label| {
             !label.is_empty()
@@ -663,6 +1247,7 @@ fn valid_ip(text: &str, start: usize, end: usize) -> bool {
     let after = tail.first().copied();
     if before.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
         || (before == Some(b':')
+            && !text[start..end].contains('.')
             && text
                 .as_bytes()
                 .get(start.wrapping_sub(2))
@@ -715,6 +1300,278 @@ fn valid_domestic(text: &str, start: usize, end: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_mode_redacts_additional_values_and_rechecks_cleanly() -> Result<()> {
+        let mut masker = Masker::new(&[], &[])?.with_strict(true);
+        let long_url = format!(
+            "https://sample@example.test/{}/[ID]?user=sample@example.test&ref=12345#more",
+            "segment/".repeat(96)
+        );
+        let source = format!(
+            concat!(
+                "リンク（{}）を参照。\n",
+                "ＷＷＷ．ｅｘａｍｐｌｅ．ｔｅｓｔ／予約／ＡＢ１２３４５？ｕ＝９８７６５。\n",
+                "予約番号：ＡＢ－１２３; Confirmation code: QR_01; Tracking # ZX-42; 会員IDはMEM-7; Booking No. VX4\n",
+                "参照 １２３４５、SNS：＠sample_user\n",
+                "+44 (0)20‑7946 0958; １２３−４５６−７８９０\n",
+                "サンプル・ミホ様、見本 次郎殿、Prof. A. Example"
+            ),
+            long_url
+        );
+        let expected = concat!(
+            "リンク（[URL]）を参照。\n[URL]。\n",
+            "予約番号：[ID]; Confirmation code: [ID]; Tracking # [ID]; 会員IDは[ID]; Booking No. [ID]\n",
+            "参照 [NUMBER]、SNS：[HANDLE]\n[PHONE]; [NUMBER]\n",
+            "[NAME]様、[NAME]殿、Prof. [NAME]"
+        );
+        assert_eq!(masker.mask(&source)?, expected);
+        let counts = masker.counts.clone();
+        assert!(masker.spans(expected)?.is_empty());
+        assert_eq!(masker.mask(expected)?, expected);
+        assert_eq!(masker.counts, counts);
+        assert_eq!(masker.field_kind("reservation_id"), Some(ID));
+        Ok(())
+    }
+
+    #[test]
+    fn strict_mode_preserves_existing_kinds_and_surrounding_text() -> Result<()> {
+        let mut masker = Masker::new(&[], &[])?.with_strict(true);
+        assert_eq!(
+            masker.mask(concat!(
+                "090-1234-5678; 4111 1111 1111 1111; 123-4567; 1234-5678-9012\n",
+                "alice@www.example.test; (https://[2001:db8::1]:8443/a(b)?ref=7)."
+            ))?,
+            concat!(
+                "[PHONE]; [CARD]; [POSTAL_CODE]; [MY_NUMBER]\n",
+                "[EMAIL]; ([URL])."
+            )
+        );
+        let ordinary = "Version 1.2.3; 2026-12-30; 24 items; 皆さん、スタッフさん。 Booking number unavailable";
+        assert_eq!(masker.mask(ordinary)?, ordinary);
+        Ok(())
+    }
+
+    #[test]
+    fn strict_handles_bare_links_reference_tokens_and_short_codes() -> Result<()> {
+        let mut masker = Masker::new(&[], &[])?.with_strict(true);
+        let value = masker
+            .mask("example.org/guest?ref=ABC123XZ / AB93C8D4 / 暗証番号：4321 / PIN: 9876")?;
+        assert_eq!(value, "[URL] / [ID] / 暗証番号：[ID] / PIN: [ID]");
+        assert_eq!(value, masker.mask(&value)?);
+        Ok(())
+    }
+
+    #[test]
+    fn labelled_names_and_explicit_fields_cover_complete_values() -> Result<()> {
+        let mut m = Masker::new(&[], &["member_ref".into()])?;
+        for name in [
+            "Alice de Example",
+            "Maël D’Exémple",
+            "María del Río",
+            "Jose\u{301} Silva",
+        ] {
+            assert_eq!(m.mask(&format!("Name: {name}"))?, "Name: [NAME]");
+        }
+        for sep in [": ", "：", "\n", "  ", ":\n\n"] {
+            let masked = m.mask(&format!("member_ref{sep}AX7"))?;
+            assert_eq!(masked, format!("member_ref{sep}[CUSTOM]"));
+            assert_eq!(m.mask(&masked)?, masked);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn common_document_punctuation_labels_and_unicode_hyphens() -> Result<()> {
+        let mut m = Masker::new(&[], &["member_ref".into()])?;
+        for email in [
+            "_demo@example.org_",
+            "demo@example.org-2024",
+            "Contact...demo@example.org",
+        ] {
+            let result = m.mask(email)?;
+            assert!(result.contains("[EMAIL]") && !result.contains("demo"));
+        }
+        for dob in [
+            "平成2年1月1日",
+            "昭和６３年１月２日",
+            "令和元年5月1日",
+            "July 2, 1990",
+            "2 July 1990",
+        ] {
+            assert_eq!(m.mask(&format!("生年月日：{dob}"))?, "生年月日：[DOB]");
+        }
+        assert_eq!(
+            m.mask("Name: John Q. Public; Name: Smith, John; Name: Alice Smith ref123")?,
+            "Name: [NAME]; Name: [NAME]; Name: [NAME] ref123"
+        );
+        assert_eq!(
+            m.mask("Public; member_ref: AX7 | other")?,
+            "Public; member_ref: [CUSTOM] | other"
+        );
+        for dash in ['‐', '‑', '‒', '–', '−', '－'] {
+            assert_eq!(
+                m.mask(&format!(
+                    "公 ０９０{dash}１２３４{dash}５６７８ 〒123{dash}4567"
+                ))?,
+                "公 [PHONE] [POSTAL_CODE]"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_fields_and_ordinary_document_separators() -> Result<()> {
+        for strict in [false, true] {
+            let mut m =
+                Masker::new(&[], &["member_ref".into(), "会員番号".into()])?.with_strict(strict);
+            for sep in ["|", "_", "'", "*"] {
+                assert_eq!(
+                    m.mask(&format!("a@example.org{sep}b@example.com"))?,
+                    format!("[EMAIL]{sep}[EMAIL]")
+                );
+            }
+            assert_eq!(
+                m.mask("First name: John Last name: Public")?,
+                "First name: [NAME] Last name: [NAME]"
+            );
+            assert_eq!(m.mask("Dr. John Q. Public")?, "Dr. [NAME]");
+            assert_eq!(
+                m.mask("氏名：見本  太郎\n氏名：ｽｽﾞｷ ｲﾁﾛｳ")?,
+                "氏名：[NAME]\n氏名：[NAME]"
+            );
+            assert_eq!(
+                m.mask("status=ok member_ref=A17")?,
+                "status=ok member_ref=[CUSTOM]"
+            );
+            assert_eq!(
+                m.mask("日付：12/30 会員番号：A17")?,
+                "日付：12/30 会員番号：[CUSTOM]"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn labels_before_punctuation_and_following_lines() -> Result<()> {
+        let mut m = Masker::new(&[], &["member_ref".into()])?;
+        assert_eq!(
+            m.mask("Name: Alice Smith: confirmed")?,
+            "Name: [NAME]: confirmed"
+        );
+        assert_eq!(m.mask("Name: Smith,John")?, "Name: [NAME]");
+        for raw in [
+            "member_ref::\nAX7",
+            "member_ref:;\nAX7",
+            "member_ref:|\nAX7",
+            "Status: OK; member_ref AX7",
+            "OK|member_ref BZ9",
+            "member_ref=AX7 member_ref=\nBZ9",
+            "member_ref = : \nAX7",
+        ] {
+            let masked = m.mask(raw)?;
+            assert!(!masked.contains("AX7") && !masked.contains("BZ9"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn distinguishes_values_from_nearby_labels() -> Result<()> {
+        for strict in [false, true] {
+            let mut m =
+                Masker::new(&[], &["member_ref".into(), "会員番号".into()])?.with_strict(strict);
+            assert_eq!(
+                m.mask("member_ref: AX7; Status: OK")?,
+                "member_ref: [CUSTOM]; Status: OK"
+            );
+            assert_eq!(m.mask("member_ref: AX|B7")?, "member_ref: [CUSTOM]");
+            for raw in [
+                "日付：12/30、会員番号：A17",
+                "見本様（会員番号：A17）",
+                "status=ok,member_ref=A17",
+            ] {
+                assert!(!m.mask(raw)?.contains("A17"), "{raw}");
+            }
+            assert_eq!(
+                m.mask("name=Alice username=alice01")?
+                    .split_whitespace()
+                    .next(),
+                Some("name=[NAME]")
+            );
+            assert_eq!(
+                m.mask("First name: John Surname: Public")?,
+                "First name: [NAME] Surname: [NAME]"
+            );
+            assert_eq!(
+                m.mask("Name: Alice Smith, Nickname: Al")?,
+                "Name: [NAME], Nickname: [NAME]"
+            );
+            for raw in [
+                "見本商事株式会社 山田様",
+                "見本商事株式会社 山田 様",
+                "東京営業部 山田様",
+            ] {
+                assert!(!m.mask(raw)?.contains("山田"));
+            }
+            assert_eq!(
+                m.mask("番号 氏名 住所\n別紙 様式")?,
+                "番号 氏名 住所\n別紙 様式"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn additional_contact_spellings() -> Result<()> {
+        let mut m = Masker::new(&[], &[])?;
+        assert_eq!(m.mask("連絡先...demo@example.org")?, "連絡先...[EMAIL]");
+        assert!(!m.mask("a@example.org-b@example.com")?.contains('@'));
+        assert_eq!(m.mask("090ー1234ー5678 03(1234)5678")?, "[PHONE] [PHONE]");
+        assert!(!m.mask("Name: Prof. Alice Example")?.contains("Alice"));
+        assert_eq!(m.mask("contact_name: Alice")?, "contact_name: [NAME]");
+        for raw in ["平成 2 年 1 月 1 日", "S55.1.2", "July 2nd, 1990"] {
+            assert_eq!(m.mask(&format!("生年月日：{raw}"))?, "生年月日：[DOB]");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_after_date_and_honorific_spacing() -> Result<()> {
+        let mut m = Masker::new(&[], &["member_ref".into()])?;
+        for prefix in ["2026-01-05", "10:02:07", "サンプルビル101"] {
+            assert_eq!(
+                m.mask(&format!("{prefix} 090-1234-5678"))?,
+                format!("{prefix} [PHONE]")
+            );
+        }
+        assert_eq!(m.mask("0001 4111-1111-1111-1111")?, "0001 [CARD]");
+        assert_eq!(m.mask("0001 1234-5678-9012")?, "0001 [MY_NUMBER]");
+        assert_eq!(m.mask("12:192.0.2.1")?, "12:[IP]");
+        assert_eq!(m.mask("見本 太郎 様\n見本　様")?, "[NAME] 様\n[NAME]　様");
+        assert_eq!(m.mask("氏名：見本 太郎（ミホン タロウ）")?, "氏名：[NAME]");
+        assert_eq!(m.mask("member_ref: AX|B7")?, "member_ref: [CUSTOM]");
+        Ok(())
+    }
+
+    #[test]
+    fn strict_urls_do_not_split_other_identifiers() -> Result<()> {
+        let mut m = Masker::new(&["start https://example.org/ end".into()], &[])?.with_strict(true);
+        let masked = m.mask("demo+www.shop@example.test start https://example.org/ end")?;
+        assert_eq!(masked, "[EMAIL] [URL]");
+        assert_eq!(m.mask(&masked)?, masked);
+        Ok(())
+    }
+
+    #[test]
+    fn strict_rules_are_opt_in() -> Result<()> {
+        let mut masker = Masker::new(&["URL".into()], &[])?.with_strict(false);
+        let extras =
+            "https://example.test/12345; Booking number: AB-42; @sample; 12345; サンプル様";
+        assert_eq!(masker.mask(extras)?, extras);
+        assert_eq!(masker.mask("[URL]")?, "[[CUSTOM]]");
+        assert_eq!(masker.field_kind("reservation_id"), None);
+        Ok(())
+    }
 
     #[test]
     fn masks_japanese_text_preserving_width_and_surrounding_text() -> Result<()> {

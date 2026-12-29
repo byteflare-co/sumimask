@@ -1,9 +1,10 @@
 const assert = require("node:assert/strict");
-const { mkdtemp, rm, writeFile } = require("node:fs/promises");
+const childProcess = require("node:child_process");
+const { mkdtemp, readFile, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
 const test = require("node:test");
-const { maskText, maskBytes, maskFile } = require("@byteflare-co/sumimask");
+const { maskText, maskBytes, maskFile, redactFile } = require("@byteflare-co/sumimask");
 
 const binary = resolve(__dirname, "../../target/debug", process.platform === "win32" ? "sumimask.exe" : "sumimask");
 const options = { binary };
@@ -86,6 +87,8 @@ test("a text string is UTF-8 even when a file encoding is configured", async () 
 
 test("invalid options cannot silently skip a requested field or change modes", async () => {
   const input = Buffer.from("account\nExample\n");
+  await assert.rejects(maskBytes(input, "csv", { binary, field: "account" }), TypeError);
+  await assert.rejects(maskText(address, { binary, wholeLine: true }), TypeError);
   for (const fields of ["account", ["account", 0], Array(1), null]) {
     await assert.rejects(maskBytes(input, "csv", { binary, fields }), TypeError);
   }
@@ -99,4 +102,86 @@ test("file input never treats a dash as empty stdin", async () => {
   for (const path of ["-", "", undefined, 1]) {
     await assert.rejects(maskFile(path, options), TypeError);
   }
+});
+
+test("redaction rejects invalid paths and options before starting the CLI", async (t) => {
+  const spawn = t.mock.method(childProcess, "spawn", () => assert.fail("Unexpected CLI call"));
+  for (const path of ["-", "", undefined, 1, "bad\0path.png"]) {
+    await assert.rejects(redactFile(path, "out.png"), TypeError);
+    await assert.rejects(redactFile("in.png", path), TypeError);
+  }
+  await assert.rejects(redactFile("in.txt", "out.png"), TypeError);
+  for (const invalid of [null, [], { binary: false }, { lang: 1 }, { termsFile: [] },
+    { fields: [1] }, { wholeLine: "false" }, { ocrAll: true }, { encoding: "utf-8" },
+    { check: true }, { json: true }]) {
+    await assert.rejects(redactFile("in.png", "out.png", invalid), TypeError);
+  }
+  assert.equal(spawn.mock.callCount(), 0);
+});
+
+test("redaction rejects missing inputs and occupied output paths", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "sumimask-ts-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const spawn = t.mock.method(childProcess, "spawn", () => assert.fail("Unexpected CLI call"));
+  const input = join(dir, "example.png");
+  const output = join(dir, "output.png");
+  await assert.rejects(redactFile(input, output), {
+    message: "Redaction input must be an accessible regular file.",
+  });
+  await writeFile(input, "placeholder");
+  await writeFile(output, "keep this");
+  for (const path of [output, input, dir]) {
+    await assert.rejects(redactFile(input, path), {
+      message: "Redaction output path already exists.",
+    });
+  }
+  assert.equal(await readFile(output, "utf8"), "keep this");
+  assert.equal(spawn.mock.callCount(), 0);
+});
+
+test("redaction passes file arguments and reads only a valid stderr report", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "sumimask-ts-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const input = join(dir, "example input.JPG");
+  const output = join(dir, "redacted output.png");
+  await writeFile(input, "placeholder");
+  const spawn = childProcess.spawn;
+  const report = { format: "png", counts: { CUSTOM: 1 }, warnings: [] };
+  let script = `
+    require("node:fs").writeFileSync(process.argv[1], "redacted", { flag: "wx" });
+    process.stderr.write(${JSON.stringify(JSON.stringify(report))});
+  `;
+  t.mock.method(childProcess, "spawn", (command, args, spawnOptions) => {
+    assert.equal(command, binary);
+    assert.deepEqual(args, [
+      "--redact", "--report", "--terms-file=example terms.txt", "--field=--example",
+      "--lang=jpn+eng", "--whole-line", "-o", output, "--", input,
+    ]);
+    assert.equal(spawnOptions.shell, false);
+    return spawn(process.execPath, ["-e", script, output], spawnOptions);
+  });
+  const redactOptions = {
+    binary, termsFile: "example terms.txt", fields: ["--example"], lang: "jpn+eng", wholeLine: true,
+  };
+  assert.deepEqual(await redactFile(input, output, redactOptions), report);
+  assert.equal(await readFile(output, "utf8"), "redacted");
+  await rm(output);
+
+  for (const response of ['{}', JSON.stringify({ ...report, format: "pdf" }),
+    JSON.stringify({ ...report, counts: { CUSTOM: -1 } }), JSON.stringify(report).repeat(2)]) {
+    script = `process.stderr.write(${JSON.stringify(response)});`;
+    await assert.rejects(redactFile(input, output, redactOptions), {
+      message: "The Sumimask CLI returned an invalid or oversized response.",
+    });
+  }
+
+  script = `process.stderr.write(process.argv[1]); process.exitCode = 2;`;
+  await assert.rejects(redactFile(input, output, redactOptions), {
+    message: "The Sumimask CLI failed.",
+  });
+
+  script = `process.stdout.write(process.argv[1]);`;
+  await assert.rejects(redactFile(input, output, redactOptions), {
+    message: "The Sumimask CLI returned an unexpected response.",
+  });
 });

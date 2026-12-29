@@ -131,3 +131,16 @@ def test_invalid_encoding_and_input_limits():
         assert proc.returncode == 2 and not proc.stdout
     with pytest.raises(MaskError):
         mask_bytes(b"incomplete", "pdf", lang="../invalid")
+
+
+def test_invalid_unicode_does_not_echo_source():
+    with pytest.raises(MaskError, match="invalid text encoding") as exc:
+        mask_text("PrivateCanary\ud800")
+    assert "Canary" not in str(exc.value)
+
+
+def test_mismatched_table_and_document_destinations(tmp_path):
+    for extension in ["csv", "tsv", "xlsx", "docx", "odt", "pptx"]:
+        output = tmp_path / f"output.{extension}"
+        result = run("--format", "txt", "-o", output, data=b"=1+2")
+        assert result.returncode == 2 and not output.exists() and not result.stdout

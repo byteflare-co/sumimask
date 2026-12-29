@@ -1,4 +1,4 @@
-use crate::{MaskError, Result, MAX_INPUT, MAX_OUTPUT, MAX_TEXT};
+use crate::{detect::Masker, MaskError, Result, MAX_INPUT, MAX_OUTPUT, MAX_TEXT};
 use image::codecs::{png::PngDecoder, webp::WebPDecoder};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use std::io::Cursor;
@@ -6,11 +6,11 @@ use std::time::{Duration, Instant};
 
 const MAX_PAGES: usize = 32;
 const MAX_IMAGE_SIDE: u32 = 8_192;
-const MAX_IMAGE_PIXELS: u64 = 12_000_000;
+const MAX_IMAGE_PIXELS: u64 = 13_000_000;
 const PDF_RENDER_SIDE: usize = 2_400;
 const MAX_RENDER_BYTES: usize = (PDF_RENDER_SIDE + 1).pow(2) + 64;
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
-const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(unix)]
 const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 const INVALID_IMAGE: MaskError = MaskError("invalid or unsupported image");
@@ -21,7 +21,13 @@ const TOOL_LIMIT: MaskError = MaskError("visual extraction output exceeds size l
 #[cfg(unix)]
 const TIMED_OUT: MaskError = MaskError("visual extraction timed out");
 
-pub(crate) fn extract_visual(data: &[u8], fmt: &str, ocr_all: bool, lang: &str) -> Result<String> {
+pub(crate) fn extract_visual(
+    masker: &mut Masker,
+    data: &[u8],
+    fmt: &str,
+    ocr_all: bool,
+    lang: &str,
+) -> Result<String> {
     if data.is_empty() || data.len() > MAX_INPUT {
         return Err(MaskError("invalid visual input size"));
     }
@@ -31,22 +37,25 @@ pub(crate) fn extract_visual(data: &[u8], fmt: &str, ocr_all: bool, lang: &str) 
 
     let deadline = Instant::now() + DOCUMENT_TIMEOUT;
     if fmt == "pdf" {
-        return extract_pdf(data, ocr_all, lang, deadline);
+        return extract_pdf(masker, data, ocr_all, lang, deadline);
     }
 
-    let format = match fmt {
+    let raster = image_raster(data, raster_format(fmt)?)?;
+    masker.mask(&ocr(&raster, lang, deadline)?)
+}
+
+pub(crate) fn raster_format(fmt: &str) -> Result<ImageFormat> {
+    Ok(match fmt {
         "png" => ImageFormat::Png,
         "jpg" | "jpeg" => ImageFormat::Jpeg,
-        "tiff" | "tif" => ImageFormat::Tiff,
+        "tif" | "tiff" => ImageFormat::Tiff,
         "webp" => ImageFormat::WebP,
         "bmp" => ImageFormat::Bmp,
         _ => return Err(MaskError("unsupported visual format")),
-    };
-    let raster = image_raster(data, format)?;
-    ocr(&raster, lang, deadline)
+    })
 }
 
-fn valid_language(lang: &str) -> bool {
+pub(crate) fn valid_language(lang: &str) -> bool {
     lang.len() <= 64
         && lang.split('+').all(|part| {
             let mut bytes = part.bytes();
@@ -55,7 +64,13 @@ fn valid_language(lang: &str) -> bool {
         })
 }
 
-fn extract_pdf(data: &[u8], ocr_all: bool, lang: &str, deadline: Instant) -> Result<String> {
+fn extract_pdf(
+    masker: &mut Masker,
+    data: &[u8],
+    ocr_all: bool,
+    lang: &str,
+    deadline: Instant,
+) -> Result<String> {
     if !data.starts_with(b"%PDF-") {
         return Err(MaskError("invalid PDF header"));
     }
@@ -68,42 +83,114 @@ fn extract_pdf(data: &[u8], ocr_all: bool, lang: &str, deadline: Instant) -> Res
         deadline,
     )?;
     let pages = pdf_page_count(&info)?;
-    let native = if ocr_all {
-        String::new()
-    } else {
-        let bytes = run_tool(
-            "pdftotext",
-            &["-enc", "UTF-8", "-", "-"],
-            data,
-            MAX_TEXT + MAX_PAGES,
-            deadline,
-        )?;
-        String::from_utf8(bytes).map_err(|_| MaskError("invalid PDF text encoding"))?
-    };
-    let mut native_pages = if ocr_all {
-        None
-    } else {
-        Some(pdf_text_pages(&native, pages)?)
-    };
-
+    let layout = cropped_layout(data, deadline)?;
+    let native = pdf_text_pages(&layout, pages)?;
     let mut result = String::new();
-    for page in 1..=pages {
-        let native_page = native_pages
-            .as_mut()
-            .and_then(Iterator::next)
-            .unwrap_or("")
-            .trim();
-        if native_page.is_empty() {
-            let text = ocr_pdf_page(data, page, lang, deadline)?;
-            append_page(&mut result, &text)?;
+    let mut pending = false;
+    for (index, page) in native.iter().enumerate() {
+        let recognized = if page.is_empty() || ocr_all {
+            ocr_pdf_page(data, index + 1, lang, deadline)?
         } else {
-            append_page(&mut result, native_page)?;
-        }
+            String::new()
+        };
+        let masked = merge_views(page, &recognized, masker, pending)?;
+        // Capture a trailing label before replacing any other field in that row.
+        pending =
+            masker.ends_with_pending_field(page) || masker.ends_with_pending_field(&recognized);
+        append_page(&mut result, &masked)?;
     }
-    Ok(result)
+    // Preserve context for a field label at the bottom of a page.
+    masker.mask(&result)
 }
 
-fn pdf_page_count(info: &[u8]) -> Result<usize> {
+// Match each view in its original order before deduplicating lines. A label
+// missing from one view must still protect a value visible in both views.
+fn merge_views(native: &str, ocr: &str, masker: &mut Masker, pending: bool) -> Result<String> {
+    use std::collections::{BTreeMap, VecDeque};
+    if native.is_empty() {
+        return masker.mask_with_pending(ocr, pending);
+    }
+    if ocr.is_empty() {
+        return masker.mask_with_pending(native, pending);
+    }
+    let mut seen = BTreeMap::<&str, VecDeque<usize>>::new();
+    let mut text = String::new();
+    let mut merged = Vec::new();
+    let mut values = std::collections::BTreeSet::new();
+    for (source, original) in [(native, true), (ocr, false)] {
+        let spans = masker.spans_with_pending(source, pending)?;
+        for &(start, end, kind) in &spans {
+            if matches!(kind, "CUSTOM" | "NAME" | "ID" | "ADDRESS" | "DOB") {
+                values.insert(source[start..end].trim());
+            }
+        }
+        let mut pos = 0;
+        for row in source.split_inclusive('\n') {
+            let line = row.trim_end_matches('\n');
+            let found = if original {
+                None
+            } else {
+                seen.get_mut(line).and_then(VecDeque::pop_front)
+            };
+            let dest = if let Some(offset) = found {
+                offset
+            } else {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                let offset = text.len();
+                if offset + line.len() > MAX_TEXT {
+                    return Err(TOOL_LIMIT);
+                }
+                text.push_str(line);
+                if original {
+                    seen.entry(line).or_default().push_back(offset);
+                }
+                offset
+            };
+            let first = spans.partition_point(|s| s.1 <= pos);
+            for &(from, to, kind) in &spans[first..] {
+                if from >= pos + line.len() {
+                    break;
+                }
+                if !line.is_empty() {
+                    merged.push((
+                        dest + from.saturating_sub(pos),
+                        dest + line.len().min(to - pos),
+                        kind,
+                    ));
+                }
+            }
+            pos += row.len();
+        }
+    }
+    // A native label may be followed by a value only present in the scan.
+    merged.extend(masker.spans(&text)?);
+    // A detected field may be present as a bare value in the other
+    // representation, e.g. an OCR line that lost its heading.
+    values.remove("");
+    if !values.is_empty() {
+        let terms = aho_corasick::AhoCorasick::new(values).map_err(|_| TOOL_LIMIT)?;
+        for found in terms.find_overlapping_iter(&text) {
+            // Match an independent value, not the suffix of another product
+            // code or a single digit inside a date.
+            let token = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            let value = &text[found.start()..found.end()];
+            if (value.starts_with(token) && text[..found.start()].ends_with(token))
+                || (value.ends_with(token) && text[found.end()..].starts_with(token))
+            {
+                continue;
+            }
+            if merged.len() >= 400_000 {
+                return Err(TOOL_LIMIT);
+            }
+            merged.push((found.start(), found.end(), "CUSTOM"));
+        }
+    }
+    masker.mask_ranges(&text, merged)
+}
+
+pub(crate) fn pdf_page_count(info: &[u8]) -> Result<usize> {
     let info = std::str::from_utf8(info).map_err(|_| MaskError("invalid PDF information"))?;
     let field = |key| {
         let mut values = info.lines().filter_map(|line| line.strip_prefix(key));
@@ -119,12 +206,60 @@ fn pdf_page_count(info: &[u8]) -> Result<usize> {
         .ok_or(MaskError("invalid PDF page count or page limit exceeded"))
 }
 
-fn pdf_text_pages(text: &str, pages: usize) -> Result<impl Iterator<Item = &str>> {
-    // Poppler writes one form feed after every page, even when the page is empty.
-    if !text.ends_with('\x0c') || text.bytes().filter(|byte| *byte == b'\x0c').count() != pages {
-        return Err(MaskError("PDF text page count mismatch"));
+pub(crate) fn cropped_layout(data: &[u8], deadline: Instant) -> Result<Vec<u8>> {
+    // Poppler's plain text mode ignores -cropbox. Read only words from the
+    // cropped layout, never the XHTML document header or PDF metadata.
+    run_tool(
+        "pdftotext",
+        &["-bbox-layout", "-cropbox", "-enc", "UTF-8", "-", "-"],
+        data,
+        MAX_INPUT,
+        deadline,
+    )
+}
+
+pub(crate) fn parse_layout(layout: &[u8]) -> Result<roxmltree::Document<'_>> {
+    const INVALID: MaskError = MaskError("invalid PDF text layout");
+    let xml = std::str::from_utf8(layout).map_err(|_| INVALID)?;
+    let doc = roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            allow_dtd: true,
+            nodes_limit: 1_000_000,
+            ..Default::default()
+        },
+    )
+    .map_err(|_| INVALID)?;
+    Ok(doc)
+}
+
+fn pdf_text_pages(layout: &[u8], pages: usize) -> Result<Vec<String>> {
+    const INVALID: MaskError = MaskError("invalid PDF text layout");
+    let doc = parse_layout(layout)?;
+    let mut result = Vec::with_capacity(pages);
+    for page in doc.descendants().filter(|n| n.has_tag_name("page")) {
+        if result.len() == pages {
+            return Err(INVALID);
+        }
+        let mut body = String::new();
+        for line in page.descendants().filter(|n| n.has_tag_name("line")) {
+            let mut sep = if body.is_empty() { "" } else { "\n" };
+            for word in line.children().filter(|n| n.has_tag_name("word")) {
+                let text = word.text().ok_or(INVALID)?;
+                if body.len() + sep.len() + text.len() > MAX_TEXT {
+                    return Err(TOOL_LIMIT);
+                }
+                body.push_str(sep);
+                body.push_str(text);
+                sep = " ";
+            }
+        }
+        result.push(body);
     }
-    Ok(text.split_terminator('\x0c'))
+    if result.len() != pages {
+        return Err(INVALID);
+    }
+    Ok(result)
 }
 
 fn ocr_pdf_page(data: &[u8], page: usize, lang: &str, deadline: Instant) -> Result<String> {
@@ -138,6 +273,7 @@ fn ocr_pdf_page(data: &[u8], page: usize, lang: &str, deadline: Instant) -> Resu
             "-l",
             &page,
             "-singlefile",
+            "-cropbox",
             "-scale-to",
             &side,
             "-gray",
@@ -154,15 +290,7 @@ fn ocr(raster: &[u8], lang: &str, deadline: Instant) -> Result<String> {
     if raster.is_empty() {
         return Err(MaskError("empty OCR image"));
     }
-    // Tesseract can exit successfully after silently dropping one language.
-    let langs = run_tool("tesseract", &["--list-langs"], &[], 64 * 1024, deadline)?;
-    let available = String::from_utf8_lossy(&langs);
-    if !lang
-        .split('+')
-        .all(|name| available.lines().any(|item| item.trim() == name))
-    {
-        return Err(MaskError("required OCR language is not installed"));
-    }
+    check_languages(lang, deadline)?;
     let bytes = run_tool(
         "tesseract",
         &["stdin", "stdout", "-l", lang],
@@ -180,6 +308,19 @@ fn ocr(raster: &[u8], lang: &str, deadline: Instant) -> Result<String> {
     Ok(text)
 }
 
+pub(crate) fn check_languages(lang: &str, deadline: Instant) -> Result<()> {
+    // Tesseract can exit successfully after silently dropping one language.
+    let langs = run_tool("tesseract", &["--list-langs"], &[], 64 * 1024, deadline)?;
+    let available = String::from_utf8_lossy(&langs);
+    if !lang
+        .split('+')
+        .all(|name| available.lines().any(|item| item.trim() == name))
+    {
+        return Err(MaskError("required OCR language is not installed"));
+    }
+    Ok(())
+}
+
 fn append_page(output: &mut String, page: &str) -> Result<()> {
     let separator = if output.is_empty() { "" } else { "\n\n" };
     if output.len() + separator.len() + page.len() > MAX_TEXT.min(MAX_OUTPUT) {
@@ -190,7 +331,7 @@ fn append_page(output: &mut String, page: &str) -> Result<()> {
     Ok(())
 }
 
-fn image_raster(data: &[u8], format: ImageFormat) -> Result<Vec<u8>> {
+pub(crate) fn load_image(data: &[u8], format: ImageFormat) -> Result<DynamicImage> {
     if image::guess_format(data).ok() != Some(format) {
         return Err(INVALID_IMAGE);
     }
@@ -226,6 +367,11 @@ fn image_raster(data: &[u8], format: ImageFormat) -> Result<Vec<u8>> {
         }
     };
 
+    Ok(image)
+}
+
+fn image_raster(data: &[u8], format: ImageFormat) -> Result<Vec<u8>> {
+    let image = load_image(data, format)?;
     // Forward only pixels. Flatten transparency against white for OCR.
     let pixels = image.into_luma_alpha8();
     let header = format!("P5\n{} {}\n255\n", pixels.width(), pixels.height());
@@ -290,7 +436,7 @@ fn require_single_tiff_page(data: &[u8]) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn run_tool(
+pub(crate) fn run_tool(
     name: &str,
     args: &[&str],
     input: &[u8],
@@ -498,7 +644,7 @@ fn exchange(
 }
 
 #[cfg(not(unix))]
-fn run_tool(_: &str, _: &[&str], _: &[u8], _: usize, _: Instant) -> Result<Vec<u8>> {
+pub(crate) fn run_tool(_: &str, _: &[&str], _: &[u8], _: usize, _: Instant) -> Result<Vec<u8>> {
     Err(MaskError("visual extraction requires a Unix platform"))
 }
 
@@ -542,22 +688,58 @@ mod tests {
 
     #[test]
     fn preserves_empty_pdf_pages_for_ocr() {
-        let pages: Vec<_> = pdf_text_pages("First page\n\x0c\x0cLast page\n\x0c", 3)
-            .unwrap()
-            .collect();
-        assert_eq!(pages, ["First page\n", "", "Last page\n"]);
-        assert!(pdf_text_pages("First page\n\x0c", 2).is_err());
-        assert!(pdf_text_pages("First page\n", 1).is_err());
+        let layout = b"<doc><page><line><word>First</word><word>page</word></line></page><page/><page><line><word>Last</word></line></page></doc>";
+        assert_eq!(
+            pdf_text_pages(layout, 3).unwrap(),
+            ["First page", "", "Last"]
+        );
+        assert!(pdf_text_pages(layout, 2).is_err());
+        assert!(pdf_text_pages(layout, 4).is_err());
+    }
+
+    #[test]
+    fn preserves_field_context_in_both_views() -> Result<()> {
+        for (native, ocr) in [
+            ("member_ref: AX7", "AX7"),
+            ("AX7", "member_ref: AX7"),
+            ("member_ref:", "AX7"),
+            ("AX7", "member_ref:\nAX7"),
+            ("member_ref:\nAX7", "AX7"),
+            ("member_ref:\nFooter", "member_ref:\nAX7"),
+        ] {
+            let mut m = Masker::new(&[], &["member_ref".into()])?;
+            let output = merge_views(native, ocr, &mut m, false)?;
+            assert!(!output.contains("AX7") && output.contains("[CUSTOM]"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn page_continuations_cover_both_views_and_respect_token_edges() -> Result<()> {
+        let mut m = Masker::new(&[], &["member_ref".into()])?;
+        let pending = m.ends_with_pending_field("member_ref=AX7 member_ref=\n");
+        assert!(pending);
+        assert_eq!(
+            merge_views("BZ9", "BZ9/", &mut m, pending)?,
+            "[CUSTOM]\n[CUSTOM]"
+        );
+        for (value, public) in [("AX7", "Product: TAX7"), ("1", "2026-01-11")] {
+            let view = format!("member_ref: {value}\n{public}");
+            let result = merge_views(&view, value, &mut m, false)?;
+            assert_eq!(result, format!("member_ref: [CUSTOM]\n{public}\n[CUSTOM]"));
+        }
+        Ok(())
     }
 
     #[test]
     fn rejects_oversize_inputs_and_page_output() {
+        let mut m = Masker::new(&[], &[]).unwrap();
         let input = vec![0; MAX_INPUT + 1];
         assert_eq!(
-            extract_visual(&input, "png", false, "eng"),
+            extract_visual(&mut m, &input, "png", false, "eng"),
             Err(MaskError("invalid visual input size"))
         );
-        assert!(extract_visual(b"invalid", "pdf", false, "eng").is_err());
+        assert!(extract_visual(&mut m, b"invalid", "pdf", false, "eng").is_err());
 
         let mut text = "x".repeat(MAX_TEXT - 2);
         assert_eq!(append_page(&mut text, "z"), Err(TOOL_LIMIT));
@@ -580,7 +762,7 @@ mod tests {
     #[test]
     fn rejects_images_over_the_pixel_budget() {
         let mut png = Vec::new();
-        let (width, height) = (4_000, 3_001);
+        let (width, height) = (4_000, 3_251);
         PngEncoder::new(&mut png)
             .write_image(
                 &vec![0; (width * height) as usize],

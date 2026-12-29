@@ -24,6 +24,8 @@ pub mod cli;
 mod detect;
 mod documents;
 mod office;
+mod redact;
+pub use redact::{redact_bytes, redact_file, RedactionReport};
 #[cfg(feature = "python")]
 mod python;
 mod structured;
@@ -46,6 +48,8 @@ pub struct Options {
     pub terms: Vec<String>,
     pub fields: Vec<String>,
     pub lang: String,
+    /// Also mask URLs, handles and possible identifiers. May mask ordinary data.
+    pub strict: bool,
     pub ocr_all: bool,
     pub encoding: String,
 }
@@ -56,6 +60,7 @@ impl Default for Options {
             terms: vec![],
             fields: vec![],
             lang: "eng".into(),
+            strict: false,
             ocr_all: false,
             encoding: "utf-8".into(),
         }
@@ -182,7 +187,7 @@ pub fn mask_bytes(data: &[u8], format: &str, options: &Options) -> Result<MaskRe
         "yml" => "yaml",
         s => s,
     };
-    let mut m = Masker::new(&options.terms, &options.fields)?;
+    let mut m = Masker::new(&options.terms, &options.fields)?.with_strict(options.strict);
     let mut warnings = vec![];
     let mut output = "txt";
     let text = match fmt {
@@ -191,14 +196,14 @@ pub fn mask_bytes(data: &[u8], format: &str, options: &Options) -> Result<MaskRe
             office::mask_office(data, fmt, &mut m)?
         }
         "pdf" | "png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff" | "webp" => {
-            let body = visual::extract_visual(data, fmt, options.ocr_all, &options.lang)?;
+            let body = visual::extract_visual(&mut m, data, fmt, options.ocr_all, &options.lang)?;
             documents::require_text(&body)?;
             warnings.push(EXTRACT);
             warnings.push(OCR);
             if fmt == "pdf" && !options.ocr_all {
                 warnings.push("Images on PDF pages with a text layer are omitted. Use --ocr-all to recognize entire pages.");
             }
-            m.mask(&body)?
+            body
         }
         "eml" => {
             warnings.push(EXTRACT);

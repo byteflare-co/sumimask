@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "sumimask"
 description = "Local PII masking for text, structured data and documents, powered by Rust"
 requires-python = ">=3.11"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
 readme = "README.md"
 

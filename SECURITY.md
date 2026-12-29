@@ -6,7 +6,7 @@ Sumimask finds patterns and explicit labels. It does not guarantee de-identifica
 - Use `--check --report` when only counts are needed. Standard masking and `--json` both return content. Errors do not include input text or paths from the engine.
 - Run untrusted files as an unprivileged user in an offline sandbox with CPU, memory and process limits. Keep parsers and OCR tools updated. Library calls use the host process. File limits do not bound all parser allocations. PDF/OCR child processes have time limits and a Linux address-space limit. Other systems need their own memory limits.
 - Do not treat output as executable code, HTML or trusted agent instructions. Inspect spreadsheet exports as data. Use neutral filenames, check output warnings, and review both missed and excessive masking.
-- PDF text layers may be incomplete, hidden, out of order, or different from visible content. OCR may change characters or miss whole regions. Formatting, hidden text, metadata and attachments are outside the extraction contract. The original file still contains its original information.
+- PDF text layers may be incomplete, hidden, out of order, or different from visible content. OCR may change characters or miss whole regions. Formatting, hidden text, metadata and attachments are outside the extraction contract. The original file still contains its original information. Black rectangles replace pixels only where a match was located. Review the entire output image or PDF visually, including captions, codes, faces, handwriting and graphics. Zero detections can produce an unchanged-looking file. A second OCR pass cannot prove that the result is safe.
 
 ## Reporting
 
