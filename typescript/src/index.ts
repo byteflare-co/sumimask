@@ -25,7 +25,7 @@ export interface MaskResult {
 export async function maskText(text: string, options?: MaskOptions): Promise<string> {
   if (typeof text !== "string") throw new Error("Masking input must be a string.");
   checkInputSize(Buffer.byteLength(text, "utf8"));
-  return (await maskBytes(Buffer.from(text, "utf8"), "txt", options)).text;
+  return (await maskBytes(Buffer.from(text, "utf8"), "txt", { ...options, encoding: "utf-8" })).text;
 }
 
 export async function maskBytes(

@@ -79,3 +79,7 @@ test("shares the same structured result as Python and Rust", async () => {
     format: "csv",
   });
 });
+
+test("a text string is UTF-8 even when a file encoding is configured", async () => {
+  assert.equal(await maskText(address, { binary, encoding: "utf-16le" }), "[EMAIL]");
+});

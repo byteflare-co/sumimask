@@ -365,7 +365,12 @@ impl Body {
 }
 
 fn mask_rows(rows: &[Row], masker: &mut Masker, out: &mut String) -> Result<()> {
-    let headers = rows.first().ok_or(INVALID)?;
+    let headers: BTreeMap<_, _> = rows
+        .first()
+        .ok_or(INVALID)?
+        .iter()
+        .filter_map(|(&column, key)| masker.field_kind(key).map(|kind| (column, kind)))
+        .collect();
     for (number, row) in rows.iter().enumerate() {
         if number > 0 {
             append(out, "\n", MAX_OUTPUT)?;
@@ -375,10 +380,12 @@ fn mask_rows(rows: &[Row], masker: &mut Masker, out: &mut String) -> Result<()> 
             for _ in position..column + usize::from(position != 0) {
                 append(out, "\t", MAX_OUTPUT)?;
             }
-            let masked = match headers.get(&column) {
-                Some(header) if number > 0 => mask_cell(value, header, masker)?,
-                _ => mask_cell(value, "", masker)?,
+            let field = if number == 0 {
+                None
+            } else {
+                headers.get(&column).copied()
             };
+            let masked = mask_cell(value, field, masker)?;
             for fragment in masked.split_inclusive(['\\', '\t', '\r', '\n']) {
                 let escaped = match fragment.as_bytes().last() {
                     Some(b'\\') => "\\\\",

@@ -83,21 +83,24 @@ impl Masker {
     }
 
     pub(crate) fn field_kind(&self, key: &str) -> Option<&'static str> {
+        if key.is_empty() {
+            return None;
+        }
+        let normalized = canonical_field(key);
+        if self.fields.contains(&normalized) {
+            return Some(CUSTOM);
+        }
         // A key already replaced by our detector must not acquire a new
-        // meaning (for example "[EMAIL]" becoming the "email" column).
-        if key.len() > 1024
-            || self
-                .rules
-                .protected
-                .find(key)
-                .is_some_and(|span| span.range() == (0..key.len()))
+        // meaning, but explicit field selections always take precedence.
+        if self
+            .rules
+            .protected
+            .find(key)
+            .is_some_and(|span| span.range() == (0..key.len()))
         {
             return None;
         }
-        let key = canonical_field(key);
-        if self.fields.contains(&key) {
-            return Some(CUSTOM);
-        }
+        let key = normalized;
         Some(match key.as_str() {
             "ssn" | "socialsecuritynumber" => SSN,
             "macaddress" | "macアドレス" => MAC,

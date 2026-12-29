@@ -42,7 +42,9 @@ sumimask --check --report -- "$output"
 ```
 
 In check mode 0 means no matches, 1 means matches, and 2 means a processing
-error. A normal masking run must exit 0. On error, report the failure without
+error. A normal masking run must exit 0. If an output exceeds the 4 MiB
+text input limit, report that automatic rechecking is unavailable for that
+artifact. Do not mark it clean. On error, report the failure without
 pasting any input. Do not fall back to copying or showing the source. If a
 match remains, flag it for local review. Report the new artifact, counts and
 warnings. Zero matches do not guarantee anonymity. Names without context,

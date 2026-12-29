@@ -22,7 +22,7 @@ CLI, and `maskFile` infers the format from the extension. Both return
 
 All three functions accept `binary` to select a trusted CLI executable,
 `termsFile` for a custom terms list, `fields` for additional columns to mask,
-`ocrAll` to OCR every page, `encoding` for text input, and `lang` to select the OCR language.
+`ocrAll` to OCR every page, `encoding` for file and byte inputs (strings always use UTF-8), and `lang` to select the OCR language.
 Input is limited to 32 MiB and output text to 16 MiB, with additional
 format-specific limits enforced by the CLI. Failures reject the promise.
 

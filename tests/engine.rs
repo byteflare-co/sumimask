@@ -135,3 +135,35 @@ fn encoding_is_explicit_and_limits_are_checked() -> Result<()> {
     assert!(process("abc\0def", "txt").is_err());
     Ok(())
 }
+
+#[test]
+fn configured_header_overrides_an_existing_marker() -> Result<()> {
+    let opts = Options {
+        fields: vec!["[ID]".into()],
+        ..Options::default()
+    };
+    for (fmt, source, expected) in [
+        (
+            "csv",
+            "[ID],plan\nSecret,basic\n",
+            "[ID],plan\n[CUSTOM],basic\n",
+        ),
+        ("json", r#"{"[ID]":"Secret"}"#, r#"{"[ID]":"[CUSTOM]"}"#),
+    ] {
+        let result = mask_bytes(source.as_bytes(), fmt, &opts)?;
+        assert_eq!(result.text, expected);
+        assert_eq!(result.counts["CUSTOM"], 1);
+        assert!(!mask_bytes(expected.as_bytes(), fmt, &opts)?.detected());
+    }
+    Ok(())
+}
+
+#[test]
+fn toml_dates_are_strings_and_non_finite_numbers_fail() -> Result<()> {
+    for value in ["nan", "inf", "-inf"] {
+        assert!(process(&format!("data=[1, {{n={value}}}]"), "toml").is_err());
+    }
+    let result = process("day = 2020-01-02", "toml")?;
+    assert_eq!(result.text, r#"{"day":"2020-01-02"}"#);
+    Ok(())
+}

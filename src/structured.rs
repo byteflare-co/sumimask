@@ -81,8 +81,8 @@ fn field_token(value: &str, kind: &str, m: &mut Masker) -> String {
     }
 }
 
-pub(crate) fn mask_cell(value: &str, header: &str, m: &mut Masker) -> Result<String> {
-    if let Some(kind) = m.field_kind(header) {
+pub(crate) fn mask_cell(value: &str, field: Option<&str>, m: &mut Masker) -> Result<String> {
+    if let Some(kind) = field {
         return Ok(field_token(value, kind, m));
     }
     // Long numbers can contain identifiers even in decimal or exponent
@@ -122,7 +122,7 @@ fn transform(val: Value, header: &str, m: &mut Masker, depth: usize) -> Result<V
         Value::Object(obj) => {
             let mut out = Map::new();
             for (key, value) in obj {
-                let safe = mask_cell(&key, "", m)?;
+                let safe = mask_cell(&key, None, m)?;
                 if out.contains_key(&safe) {
                     return Err(COLLISION);
                 }
@@ -130,10 +130,10 @@ fn transform(val: Value, header: &str, m: &mut Masker, depth: usize) -> Result<V
             }
             Value::Object(out)
         }
-        Value::String(s) => Value::String(mask_cell(&s, "", m)?),
+        Value::String(s) => Value::String(mask_cell(&s, None, m)?),
         Value::Number(n) => {
             let original = n.to_string();
-            let safe = mask_cell(&original, "", m)?;
+            let safe = mask_cell(&original, None, m)?;
             if safe == original {
                 Value::Number(n)
             } else {
@@ -141,6 +141,30 @@ fn transform(val: Value, header: &str, m: &mut Masker, depth: usize) -> Result<V
             }
         }
         other => other,
+    })
+}
+
+fn toml_json(value: toml::Value, depth: usize) -> Result<Value> {
+    use toml::Value as T;
+    if depth > 64 {
+        return Err(LIMIT);
+    }
+    Ok(match value {
+        T::Table(fields) => Value::Object(
+            fields
+                .into_iter()
+                .map(|(key, val)| Ok((key, toml_json(val, depth + 1)?)))
+                .collect::<Result<_>>()?,
+        ),
+        T::Array(items) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| toml_json(item, depth + 1))
+                .collect::<Result<_>>()?,
+        ),
+        T::Datetime(date) => date.to_string().into(),
+        T::Float(number) if !number.is_finite() => return Err(INVALID),
+        other => serde_json::to_value(other).map_err(|_| INVALID)?,
     })
 }
 
@@ -162,7 +186,7 @@ fn one(input: &str, fmt: &str, m: &mut Masker) -> Result<String> {
         }
         "toml" => {
             let t = toml::from_str::<toml::Value>(input).map_err(|_| INVALID)?;
-            serde_json::to_value(t).map_err(|_| INVALID)?
+            toml_json(t, 0)?
         }
         _ => {
             serde_json::from_str::<Unique>(input)
@@ -237,7 +261,7 @@ pub(crate) fn table(input: &str, sep: u8, m: &mut Masker) -> Result<String> {
     let mut writer = csv::WriterBuilder::new()
         .delimiter(sep)
         .from_writer(Vec::new());
-    let mut headers = None::<csv::StringRecord>;
+    let mut headers = None::<Vec<Option<&'static str>>>;
     let mut total = 0usize;
     for row in reader.records() {
         let row = row.map_err(|_| INVALID)?;
@@ -247,7 +271,7 @@ pub(crate) fn table(input: &str, sep: u8, m: &mut Masker) -> Result<String> {
         }
         let mut out = Vec::with_capacity(row.len());
         for (idx, value) in row.iter().enumerate() {
-            let header = headers.as_ref().and_then(|h| h.get(idx)).unwrap_or("");
+            let header = headers.as_ref().and_then(|h| h[idx]);
             let masked = mask_cell(value, header, m)?;
             if !safe_for_sheet(&masked) {
                 return Err(MaskError("unsafe spreadsheet formula"));
@@ -258,7 +282,7 @@ pub(crate) fn table(input: &str, sep: u8, m: &mut Masker) -> Result<String> {
             if out.iter().collect::<HashSet<_>>().len() != out.len() {
                 return Err(COLLISION);
             }
-            headers = Some(row);
+            headers = Some(row.iter().map(|name| m.field_kind(name)).collect());
         }
         writer.write_record(out).map_err(|_| INVALID)?;
         if writer.get_ref().len() > MAX_OUTPUT {
