@@ -26,12 +26,19 @@ const IP: &str = "IP";
 const SSN: &str = "SSN";
 const MAC: &str = "MAC";
 const CUSTOM: &str = "CUSTOM";
+const URL: &str = "URL";
+const ID: &str = "ID";
+const NUMBER: &str = "NUMBER";
+const HANDLE: &str = "HANDLE";
+const BASE_MARKERS: &str =
+    r"\[(?:EMAIL|PHONE|NAME|ADDRESS|DOB|POSTAL_CODE|CARD|MY_NUMBER|IP|ID|SSN|MAC|CUSTOM)\]";
 
 pub(crate) struct Masker {
     pub(crate) counts: BTreeMap<String, usize>,
     terms: Option<AhoCorasick>,
     fields: BTreeSet<String>,
     rules: &'static Rules,
+    strict: bool,
 }
 
 impl Masker {
@@ -80,7 +87,13 @@ impl Masker {
             terms,
             fields,
             rules,
+            strict: false,
         })
+    }
+
+    pub(crate) fn with_strict(mut self, enabled: bool) -> Self {
+        self.strict = enabled;
+        self
     }
 
     pub(crate) fn field_kind(&self, key: &str) -> Option<&'static str> {
@@ -90,6 +103,37 @@ impl Masker {
         let key = self.rules.field_key(key);
         if self.fields.contains(&key) {
             return Some(CUSTOM);
+        }
+        if self.strict
+            && matches!(
+                key.as_str(),
+                "bookingnumber"
+                    | "bookingid"
+                    | "bookingreference"
+                    | "reservationnumber"
+                    | "reservationid"
+                    | "reservationcode"
+                    | "confirmationnumber"
+                    | "confirmationcode"
+                    | "trackingnumber"
+                    | "trackingid"
+                    | "trackingcode"
+                    | "memberid"
+                    | "membernumber"
+                    | "membershipid"
+                    | "membershipnumber"
+                    | "予約番号"
+                    | "予約コード"
+                    | "確認番号"
+                    | "確認コード"
+                    | "認証コード"
+                    | "追跡番号"
+                    | "会員番号"
+                    | "会員id"
+                    | "送り状番号"
+            )
+        {
+            return Some(ID);
         }
         Some(match key.as_str() {
             "ssn" | "socialsecuritynumber" => SSN,
@@ -104,7 +148,7 @@ impl Masker {
             | "nationalid"
             | "bankaccountnumber"
             | "口座番号"
-            | "iban" => "ID",
+            | "iban" => ID,
             "email"
             | "emailaddress"
             | "mailaddress"
@@ -172,20 +216,30 @@ impl Masker {
         *count = count.saturating_add(1);
     }
 
-    pub(crate) fn mask(&mut self, text: &str) -> Result<String> {
+    /// Half-open UTF-8 ranges in the original input, before width normalization.
+    pub(crate) fn spans(&self, text: &str) -> Result<Vec<(usize, usize, &'static str)>> {
         if text.len() > MAX_TEXT {
             return Err(MaskError("text exceeds byte limit"));
         }
         let folded = fold_width(text);
         let mut matches = Vec::new();
         let mut start = 0;
-        for protected in self.rules.protected.find_iter(&folded) {
-            self.collect(&folded[start..protected.start()], start, &mut matches)?;
-            start = protected.end();
+        if self.strict {
+            for url in self.rules.url.find_iter(&folded) {
+                let value = trim_url(url.as_str());
+                if ascii_word_start(&folded, url.start())
+                    && !folded[..url.start()].ends_with(['@', '.'])
+                    && valid_url(value)
+                {
+                    self.collect_unprotected(&folded[start..url.start()], start, &mut matches)?;
+                    start = url.start() + value.len();
+                    push_match(&mut matches, 0, url.start(), start, URL, 0)?;
+                }
+            }
         }
-        self.collect(&folded[start..], start, &mut matches)?;
+        self.collect_unprotected(&folded[start..], start, &mut matches)?;
         if matches.is_empty() {
-            return Ok(text.to_owned());
+            return Ok(Vec::new());
         }
 
         matches.sort_unstable_by_key(|span| span.start);
@@ -208,33 +262,65 @@ impl Masker {
         let width_changed = matches!(folded, Cow::Owned(_));
         let mut cursor = 0;
         let mut original = 0;
-        let mut output = String::with_capacity(text.len());
-        for span in &merged {
-            let unchanged = &folded[cursor..span.start];
-            let next = original + original_len(&text[original..], unchanged, width_changed);
-            output.push_str(&text[original..next]);
-            let removed = &folded[span.start..span.end];
-            original = next + original_len(&text[next..], removed, width_changed);
-            output.push('[');
-            output.push_str(span.kind);
-            output.push(']');
+        let mut ranges = Vec::with_capacity(merged.len());
+        for span in merged {
+            let plain = &folded[cursor..span.start];
+            let start = original + original_len(&text[original..], plain, width_changed);
+            let value = &folded[span.start..span.end];
+            original = start + original_len(&text[start..], value, width_changed);
+            ranges.push((start, original, span.kind));
             cursor = span.end;
         }
-        output.push_str(&text[original..]);
+        Ok(ranges)
+    }
+
+    pub(crate) fn mask(&mut self, text: &str) -> Result<String> {
+        let mut output = String::with_capacity(text.len().min(MAX_TEXT));
+        let mut cursor = 0;
+        for (start, end, kind) in self.spans(text)? {
+            output.push_str(&text[cursor..start]);
+            output.push('[');
+            output.push_str(kind);
+            output.push(']');
+            self.record(kind);
+            cursor = end;
+        }
+        output.push_str(&text[cursor..]);
         if output.len() > MAX_OUTPUT {
             return Err(MaskError("masked text exceeds byte limit"));
         }
-        for span in merged {
-            self.record(span.kind);
-        }
         Ok(output)
+    }
+
+    fn collect_unprotected(
+        &self,
+        text: &str,
+        offset: usize,
+        matches: &mut Vec<Span>,
+    ) -> Result<()> {
+        let mut start = 0;
+        let protected = if self.strict {
+            &self.rules.strict_protected
+        } else {
+            &self.rules.protected
+        };
+        for protected in protected.find_iter(text) {
+            self.collect(&text[start..protected.start()], offset + start, matches)?;
+            start = protected.end();
+        }
+        self.collect(&text[start..], offset + start, matches)
     }
 
     fn collect(&self, text: &str, offset: usize, matches: &mut Vec<Span>) -> Result<()> {
         if text.is_empty() {
             return Ok(());
         }
-        for (priority, rule) in self.rules.detectors.iter().enumerate() {
+        let strict = if self.strict {
+            &self.rules.strict[..]
+        } else {
+            &[]
+        };
+        for (priority, rule) in self.rules.detectors.iter().chain(strict).enumerate() {
             if rule.capture {
                 for captures in rule.pattern.captures_iter(text) {
                     if let Some(value) = captures.name("value") {
@@ -273,7 +359,7 @@ impl Masker {
                     value.start(),
                     value.end(),
                     CUSTOM,
-                    self.rules.detectors.len(),
+                    self.rules.detectors.len() + strict.len(),
                 )?;
             }
         }
@@ -353,7 +439,10 @@ struct Rule {
 
 struct Rules {
     protected: Regex,
+    strict_protected: Regex,
     detectors: Vec<Rule>,
+    strict: Vec<Rule>,
+    url: Regex,
 }
 
 static RULES: OnceLock<Result<Rules>> = OnceLock::new();
@@ -487,17 +576,184 @@ impl Rules {
             true,
             valid_name,
         )?;
+        let mut strict = Vec::new();
+        let mut rule = |kind, pattern, capture, valid| -> Result<()> {
+            strict.push(Rule {
+                pattern: compile(pattern)?,
+                kind,
+                capture,
+                valid,
+            });
+            Ok(())
+        };
+        rule(
+            ID,
+            r"(?ix)(?:
+                (?:(?:booking|reservation|confirmation|tracking|membership|member|loyalty)
+                    [\x20_-]*(?:number|code|no|id|ref(?:erence)?(?:[\x20_-]*number)?)\b\.?
+                    |(?:booking|reservation|confirmation|tracking|member(?:ship)?)[\x20\t]*\#)
+                |(?:予約|確認|認証|追跡|配送|荷物|会員|メンバー)(?:番号|コード|ID|No\b\.?)
+                |お問い合わせ番号|伝票番号|送り状番号)
+                [\x20\t]*(?:[:=\#は][\x20\t]*)?
+                (?P<value>[A-Za-z0-9]+(?:[-_‐‑−][A-Za-z0-9]+)*)",
+            true,
+            valid_labeled_id,
+        )?;
+        rule(
+            ID,
+            r"(?i:暗証番号|解錠コード|入室番号|入室コード|ドアコード|キーボックス|パスコード|アクセスコード|ワンタイムパスワード|認証番号|PIN(?:\x20*code)?|passcode|door\x20*code|access\x20*code|key\x20*box|verification\x20*code|OTP)[ \t]{0,10}(?:(?:[:=はが]|is)[ \t]{0,10})?(?P<value>[#*]?[A-Za-z0-9_-]{3,32}[#*]?)",
+            true,
+            valid_labeled_id,
+        )?;
+        rule(ID, r"[A-Za-z0-9]{8,}", false, |t, a, b| {
+            t[a..b].bytes().any(|c| c.is_ascii_digit())
+                && t[a..b].bytes().any(|c| c.is_ascii_alphabetic())
+        })?;
+        rule(
+            HANDLE,
+            r"@[A-Za-z0-9_]+(?:[.-][A-Za-z0-9_]+)*",
+            false,
+            valid_handle,
+        )?;
+        rule(
+            PHONE,
+            r"\+(?:\([0-9]+\)|[0-9]+)(?:[ \t\p{Zs}.‐‑‒–−-]*(?:\([0-9]+\)|[0-9]+))*",
+            false,
+            |text, start, end| text[start..end].bytes().filter(u8::is_ascii_digit).count() >= 8,
+        )?;
+        rule(
+            NUMBER,
+            r"(?:\([0-9]+\)|[0-9]+)(?:[ \t\p{Zs}‐‑‒–−-]+(?:\([0-9]+\)|[0-9]+))+",
+            false,
+            |text, start, end| {
+                let value = &text[start..end];
+                value.bytes().filter(u8::is_ascii_digit).count() >= 8
+                    && !(value.bytes().all(|ch| ch.is_ascii_digit() || ch == b'-')
+                        && value.bytes().filter(|&ch| ch == b'-').count() == 2
+                        && valid_date(text, start, end))
+            },
+        )?;
+        rule(NUMBER, r"[0-9]{5,}", false, |_, _, _| true)?;
+        rule(
+            NAME,
+            r"(?P<value>(?:[\p{Han}々\p{Katakana}ー]{1,12}|\p{Hiragana}{2,8})[ \t・]+(?:[\p{Han}々\p{Katakana}ー]{1,12}|\p{Hiragana}{2,8})|[\p{Han}々\p{Katakana}ー]{2,12})(?:様|さま|さん|氏|殿|先生|君|くん|ちゃん)",
+            true,
+            valid_strict_honorific,
+        )?;
+        rule(
+            NAME,
+            r"(?i:Mr\.?|Mrs\.?|Ms\.?|Mx\.?|Miss|Dr\.?|Prof\.?)[ \t]+(?P<value>(?:[A-Z]\.|[A-Z][A-Za-z'’-]+)(?:[ \t]+(?:[A-Z]\.|[A-Z][A-Za-z'’-]+)){0,3})",
+            true,
+            valid_name,
+        )?;
         Ok(Self {
-            protected: compile(
-                r"\[(?:EMAIL|PHONE|NAME|ADDRESS|DOB|POSTAL_CODE|CARD|MY_NUMBER|IP|ID|SSN|MAC|CUSTOM)\]",
-            )?,
+            protected: compile(BASE_MARKERS)?,
+            strict_protected: compile(&format!(r"{BASE_MARKERS}|\[(?:URL|NUMBER|HANDLE)\]"))?,
             detectors,
+            strict,
+            url: compile(
+                r#"(?i:https?://|www\.|(?:[a-z0-9-]+\.)+[a-z]{2,20}(?::[0-9]+)?[/?])[^\s\p{Cc}<>"`\\、。，．！？；：「」『』【】〈〉《》（）]+"#,
+            )?,
         })
     }
 }
 
 fn compile(pattern: &str) -> Result<Regex> {
     Regex::new(pattern).map_err(|_| MaskError("could not build detection rules"))
+}
+
+fn trim_url(value: &str) -> &str {
+    let mut parentheses = 0;
+    let mut brackets = 0;
+    let mut braces = 0;
+    let end = value.bytes().position(|ch| {
+        let (balance, delta) = match ch {
+            b'(' => (&mut parentheses, 1),
+            b')' => (&mut parentheses, -1),
+            b'[' => (&mut brackets, 1),
+            b']' => (&mut brackets, -1),
+            b'{' => (&mut braces, 1),
+            b'}' => (&mut braces, -1),
+            _ => return false,
+        };
+        *balance += delta;
+        *balance < 0
+    });
+    value[..end.unwrap_or(value.len())].trim_end_matches(['.', ',', ';', ':', '!', '?', '\''])
+}
+
+fn valid_url(value: &str) -> bool {
+    let (has_scheme, address) = match value.split_once("://") {
+        Some((scheme, address))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
+        {
+            (true, address)
+        }
+        _ => (false, value),
+    };
+    let authority = address.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if let Some((host, port)) = host_port
+        .strip_prefix('[')
+        .and_then(|host| host.split_once(']'))
+    {
+        return has_scheme
+            && host.parse::<Ipv6Addr>().is_ok()
+            && (port.is_empty() || port.strip_prefix(':').is_some_and(valid_url_port));
+    }
+    let host = match host_port.split_once(':') {
+        Some((host, port)) if valid_url_port(port) => host,
+        Some(_) => return false,
+        None => host_port,
+    };
+    if !has_scheme && !host.contains('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|ch| ch.is_alphanumeric() || ch == '-')
+    })
+}
+
+fn valid_url_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|ch| ch.is_ascii_digit())
+}
+
+fn valid_labeled_id(text: &str, start: usize, end: usize) -> bool {
+    let value = &text[start..end];
+    value.bytes().any(|ch| ch.is_ascii_digit())
+        || (value.len() >= 3 && value.bytes().all(|ch| !ch.is_ascii_lowercase()))
+}
+
+fn valid_handle(text: &str, start: usize, end: usize) -> bool {
+    let before = text.as_bytes().get(start.wrapping_sub(1)).copied();
+    !before.is_some_and(|ch| ch.is_ascii_alphanumeric() || b".!#$%'*+^_@{|}~-".contains(&ch))
+        && !text[end..].starts_with('@')
+}
+
+fn valid_strict_honorific(text: &str, start: usize, end: usize) -> bool {
+    valid_honorific(text, start, end)
+        && !matches!(
+            &text[start..end],
+            "皆様"
+                | "お客様"
+                | "先生"
+                | "お父"
+                | "お母"
+                | "お兄"
+                | "お姉"
+                | "ご担当者"
+                | "お客"
+                | "サポート"
+                | "スタッフ"
+                | "ユーザー"
+                | "オーナー"
+        )
+        && !text[..start].ends_with(['御', '々'])
 }
 
 fn valid_address(text: &str, start: usize, end: usize) -> bool {
@@ -715,6 +971,78 @@ fn valid_domestic(text: &str, start: usize, end: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_mode_redacts_additional_values_and_rechecks_cleanly() -> Result<()> {
+        let mut masker = Masker::new(&[], &[])?.with_strict(true);
+        let long_url = format!(
+            "https://sample@example.test/{}/[ID]?user=sample@example.test&ref=12345#more",
+            "segment/".repeat(96)
+        );
+        let source = format!(
+            concat!(
+                "リンク（{}）を参照。\n",
+                "ＷＷＷ．ｅｘａｍｐｌｅ．ｔｅｓｔ／予約／ＡＢ１２３４５？ｕ＝９８７６５。\n",
+                "予約番号：ＡＢ－１２３; Confirmation code: QR_01; Tracking # ZX-42; 会員IDはMEM-7; Booking No. VX4\n",
+                "参照 １２３４５、SNS：＠sample_user\n",
+                "+44 (0)20‑7946 0958; １２３−４５６−７８９０\n",
+                "サンプル・ミホ様、見本 次郎殿、Prof. A. Example"
+            ),
+            long_url
+        );
+        let expected = concat!(
+            "リンク（[URL]）を参照。\n[URL]。\n",
+            "予約番号：[ID]; Confirmation code: [ID]; Tracking # [ID]; 会員IDは[ID]; Booking No. [ID]\n",
+            "参照 [NUMBER]、SNS：[HANDLE]\n[PHONE]; [NUMBER]\n",
+            "[NAME]様、[NAME]殿、Prof. [NAME]"
+        );
+        assert_eq!(masker.mask(&source)?, expected);
+        let counts = masker.counts.clone();
+        assert!(masker.spans(expected)?.is_empty());
+        assert_eq!(masker.mask(expected)?, expected);
+        assert_eq!(masker.counts, counts);
+        assert_eq!(masker.field_kind("reservation_id"), Some(ID));
+        Ok(())
+    }
+
+    #[test]
+    fn strict_mode_preserves_existing_kinds_and_surrounding_text() -> Result<()> {
+        let mut masker = Masker::new(&[], &[])?.with_strict(true);
+        assert_eq!(
+            masker.mask(concat!(
+                "090-1234-5678; 4111 1111 1111 1111; 123-4567; 1234-5678-9012\n",
+                "alice@www.example.test; (https://[2001:db8::1]:8443/a(b)?ref=7)."
+            ))?,
+            concat!(
+                "[PHONE]; [CARD]; [POSTAL_CODE]; [MY_NUMBER]\n",
+                "[EMAIL]; ([URL])."
+            )
+        );
+        let ordinary = "Version 1.2.3; 2026-12-30; 24 items; 皆さん、スタッフさん。 Booking number unavailable";
+        assert_eq!(masker.mask(ordinary)?, ordinary);
+        Ok(())
+    }
+
+    #[test]
+    fn strict_handles_bare_links_reference_tokens_and_short_codes() -> Result<()> {
+        let mut masker = Masker::new(&[], &[])?.with_strict(true);
+        let value = masker
+            .mask("example.org/guest?ref=ABC123XZ / AB93C8D4 / 暗証番号：4321 / PIN: 9876")?;
+        assert_eq!(value, "[URL] / [ID] / 暗証番号：[ID] / PIN: [ID]");
+        assert_eq!(value, masker.mask(&value)?);
+        Ok(())
+    }
+
+    #[test]
+    fn strict_rules_are_opt_in() -> Result<()> {
+        let mut masker = Masker::new(&["URL".into()], &[])?.with_strict(false);
+        let extras =
+            "https://example.test/12345; Booking number: AB-42; @sample; 12345; サンプル様";
+        assert_eq!(masker.mask(extras)?, extras);
+        assert_eq!(masker.mask("[URL]")?, "[[CUSTOM]]");
+        assert_eq!(masker.field_kind("reservation_id"), None);
+        Ok(())
+    }
 
     #[test]
     fn masks_japanese_text_preserving_width_and_surrounding_text() -> Result<()> {

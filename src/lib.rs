@@ -24,6 +24,8 @@ pub mod cli;
 mod detect;
 mod documents;
 mod office;
+mod redact;
+pub use redact::{redact_bytes, redact_file, RedactionReport};
 #[cfg(feature = "python")]
 mod python;
 mod structured;
@@ -46,6 +48,8 @@ pub struct Options {
     pub terms: Vec<String>,
     pub fields: Vec<String>,
     pub lang: String,
+    /// Also mask URLs, handles and possible identifiers. May mask ordinary data.
+    pub strict: bool,
     pub ocr_all: bool,
     pub encoding: String,
 }
@@ -56,6 +60,7 @@ impl Default for Options {
             terms: vec![],
             fields: vec![],
             lang: "eng".into(),
+            strict: false,
             ocr_all: false,
             encoding: "utf-8".into(),
         }
@@ -182,7 +187,7 @@ pub fn mask_bytes(data: &[u8], format: &str, options: &Options) -> Result<MaskRe
         "yml" => "yaml",
         s => s,
     };
-    let mut m = Masker::new(&options.terms, &options.fields)?;
+    let mut m = Masker::new(&options.terms, &options.fields)?.with_strict(options.strict);
     let mut warnings = vec![];
     let mut output = "txt";
     let text = match fmt {

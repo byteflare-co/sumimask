@@ -10,7 +10,7 @@ const MAX_IMAGE_PIXELS: u64 = 12_000_000;
 const PDF_RENDER_SIDE: usize = 2_400;
 const MAX_RENDER_BYTES: usize = (PDF_RENDER_SIDE + 1).pow(2) + 64;
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
-const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(unix)]
 const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 const INVALID_IMAGE: MaskError = MaskError("invalid or unsupported image");
@@ -34,19 +34,22 @@ pub(crate) fn extract_visual(data: &[u8], fmt: &str, ocr_all: bool, lang: &str) 
         return extract_pdf(data, ocr_all, lang, deadline);
     }
 
-    let format = match fmt {
-        "png" => ImageFormat::Png,
-        "jpg" | "jpeg" => ImageFormat::Jpeg,
-        "tiff" | "tif" => ImageFormat::Tiff,
-        "webp" => ImageFormat::WebP,
-        "bmp" => ImageFormat::Bmp,
-        _ => return Err(MaskError("unsupported visual format")),
-    };
-    let raster = image_raster(data, format)?;
+    let raster = image_raster(data, raster_format(fmt)?)?;
     ocr(&raster, lang, deadline)
 }
 
-fn valid_language(lang: &str) -> bool {
+pub(crate) fn raster_format(fmt: &str) -> Result<ImageFormat> {
+    Ok(match fmt {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "tif" | "tiff" => ImageFormat::Tiff,
+        "webp" => ImageFormat::WebP,
+        "bmp" => ImageFormat::Bmp,
+        _ => return Err(MaskError("unsupported visual format")),
+    })
+}
+
+pub(crate) fn valid_language(lang: &str) -> bool {
     lang.len() <= 64
         && lang.split('+').all(|part| {
             let mut bytes = part.bytes();
@@ -103,7 +106,7 @@ fn extract_pdf(data: &[u8], ocr_all: bool, lang: &str, deadline: Instant) -> Res
     Ok(result)
 }
 
-fn pdf_page_count(info: &[u8]) -> Result<usize> {
+pub(crate) fn pdf_page_count(info: &[u8]) -> Result<usize> {
     let info = std::str::from_utf8(info).map_err(|_| MaskError("invalid PDF information"))?;
     let field = |key| {
         let mut values = info.lines().filter_map(|line| line.strip_prefix(key));
@@ -154,15 +157,7 @@ fn ocr(raster: &[u8], lang: &str, deadline: Instant) -> Result<String> {
     if raster.is_empty() {
         return Err(MaskError("empty OCR image"));
     }
-    // Tesseract can exit successfully after silently dropping one language.
-    let langs = run_tool("tesseract", &["--list-langs"], &[], 64 * 1024, deadline)?;
-    let available = String::from_utf8_lossy(&langs);
-    if !lang
-        .split('+')
-        .all(|name| available.lines().any(|item| item.trim() == name))
-    {
-        return Err(MaskError("required OCR language is not installed"));
-    }
+    check_languages(lang, deadline)?;
     let bytes = run_tool(
         "tesseract",
         &["stdin", "stdout", "-l", lang],
@@ -180,6 +175,19 @@ fn ocr(raster: &[u8], lang: &str, deadline: Instant) -> Result<String> {
     Ok(text)
 }
 
+pub(crate) fn check_languages(lang: &str, deadline: Instant) -> Result<()> {
+    // Tesseract can exit successfully after silently dropping one language.
+    let langs = run_tool("tesseract", &["--list-langs"], &[], 64 * 1024, deadline)?;
+    let available = String::from_utf8_lossy(&langs);
+    if !lang
+        .split('+')
+        .all(|name| available.lines().any(|item| item.trim() == name))
+    {
+        return Err(MaskError("required OCR language is not installed"));
+    }
+    Ok(())
+}
+
 fn append_page(output: &mut String, page: &str) -> Result<()> {
     let separator = if output.is_empty() { "" } else { "\n\n" };
     if output.len() + separator.len() + page.len() > MAX_TEXT.min(MAX_OUTPUT) {
@@ -190,7 +198,7 @@ fn append_page(output: &mut String, page: &str) -> Result<()> {
     Ok(())
 }
 
-fn image_raster(data: &[u8], format: ImageFormat) -> Result<Vec<u8>> {
+pub(crate) fn load_image(data: &[u8], format: ImageFormat) -> Result<DynamicImage> {
     if image::guess_format(data).ok() != Some(format) {
         return Err(INVALID_IMAGE);
     }
@@ -226,6 +234,11 @@ fn image_raster(data: &[u8], format: ImageFormat) -> Result<Vec<u8>> {
         }
     };
 
+    Ok(image)
+}
+
+fn image_raster(data: &[u8], format: ImageFormat) -> Result<Vec<u8>> {
+    let image = load_image(data, format)?;
     // Forward only pixels. Flatten transparency against white for OCR.
     let pixels = image.into_luma_alpha8();
     let header = format!("P5\n{} {}\n255\n", pixels.width(), pixels.height());
@@ -290,7 +303,7 @@ fn require_single_tiff_page(data: &[u8]) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn run_tool(
+pub(crate) fn run_tool(
     name: &str,
     args: &[&str],
     input: &[u8],
@@ -498,7 +511,7 @@ fn exchange(
 }
 
 #[cfg(not(unix))]
-fn run_tool(_: &str, _: &[&str], _: &[u8], _: usize, _: Instant) -> Result<Vec<u8>> {
+pub(crate) fn run_tool(_: &str, _: &[&str], _: &[u8], _: usize, _: Instant) -> Result<Vec<u8>> {
     Err(MaskError("visual extraction requires a Unix platform"))
 }
 

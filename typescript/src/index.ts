@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { lstat, stat } from "node:fs/promises";
+import { extname, sep } from "node:path";
 import { TextDecoder, types } from "node:util";
 
 const MAX_INPUT = 32 * 1024 * 1024;
@@ -6,13 +8,27 @@ const MAX_OUTPUT = 16 * 1024 * 1024;
 // A single input byte can expand into a six-byte JSON escape (e.g. \u0000).
 const MAX_JSON = 6 * MAX_OUTPUT + 1024 * 1024;
 
-export interface MaskOptions {
+interface CommonOptions {
   binary?: string;
   termsFile?: string;
   fields?: readonly string[];
-  ocrAll?: boolean;
+  strict?: boolean;
   lang?: string;
+}
+
+export interface MaskOptions extends CommonOptions {
+  ocrAll?: boolean;
   encoding?: string;
+}
+
+export interface RedactOptions extends CommonOptions {
+  wholeLine?: boolean;
+}
+
+export interface RedactionReport {
+  format: "png" | "pdf";
+  counts: Record<string, number>;
+  warnings: string[];
 }
 
 export interface MaskResult {
@@ -47,6 +63,52 @@ export async function maskFile(path: string, options?: MaskOptions): Promise<Mas
   return run(["--", path], options);
 }
 
+export async function redactFile(
+  input: string,
+  output: string,
+  options: RedactOptions = {},
+): Promise<RedactionReport> {
+  for (const path of [input, output]) {
+    if (typeof path !== "string" || !path || path === "-" || path.includes("\0")) {
+      throw new TypeError("Provide local input and output file paths.");
+    }
+  }
+  const extension = extname(input).toLowerCase();
+  const format = extension === ".pdf" ? "pdf" : "png";
+  if (format === "png" && !/^\.(png|jpe?g|webp|tiff?|bmp)$/.test(extension)) {
+    throw new TypeError("Redaction input must be a PNG, JPEG, WebP, TIFF, BMP, or PDF file.");
+  }
+
+  const args = ["--redact", "--report", ...commonArgs(options)];
+  if (Object.keys(options).some((key) =>
+    !["binary", "termsFile", "fields", "lang", "wholeLine", "strict"].includes(key)
+  )) {
+    throw new TypeError("Unsupported redaction option.");
+  }
+  if (options.wholeLine !== undefined && typeof options.wholeLine !== "boolean") {
+    throw new TypeError("The wholeLine option must be a boolean.");
+  }
+  if (options.wholeLine) args.push("--whole-line");
+  // Keep a flag-shaped output name from being parsed as a CLI option.
+  args.push("-o", output.startsWith("-") ? `.${sep}${output}` : output, "--", input);
+  const binary = options.binary;
+
+  const source = await stat(input).catch(() => undefined);
+  if (!source?.isFile()) throw new Error("Redaction input must be an accessible regular file.");
+  const destination = await lstat(output).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw new Error("Could not check the redaction output path.");
+    return undefined;
+  });
+  if (destination) throw new Error("Redaction output path already exists.");
+
+  // The CLI also refuses to overwrite a destination created after the check.
+  return runCli(args, binary, (bytes) => {
+    const report = parseReport(bytes);
+    if (report.format !== format) throw new Error();
+    return { format, counts: report.counts, warnings: report.warnings };
+  }, undefined, "stderr");
+}
+
 function checkInputSize(size: number): void {
   if (size > MAX_INPUT) {
     throw new Error("Masking input exceeds 32 MiB.");
@@ -58,41 +120,61 @@ function run(
   options: MaskOptions = {},
   input?: Uint8Array | string,
 ): Promise<MaskResult> {
-  if (typeof options !== "object" || options === null || Array.isArray(options)) {
-    throw new TypeError("Masking options must be an object.");
-  }
-  for (const key of ["binary", "termsFile", "lang", "encoding"] as const) {
-    if (options[key] !== undefined && typeof options[key] !== "string") {
-      throw new TypeError(`The ${key} option must be a string.`);
-    }
+  const args = ["--json", ...commonArgs(options)];
+  if (options.encoding !== undefined && typeof options.encoding !== "string") {
+    throw new TypeError("The encoding option must be a string.");
   }
   if (options.ocrAll !== undefined && typeof options.ocrAll !== "boolean") {
     throw new TypeError("The ocrAll option must be a boolean.");
   }
+  if (options.ocrAll) args.push("--ocr-all");
+  if (options.encoding !== undefined && typeof input !== "string") {
+    args.push("--encoding=" + options.encoding);
+  }
+  args.push(...inputArgs);
+  return runCli(args, options.binary, parseResult, input);
+}
+
+function commonArgs(options: CommonOptions): string[] {
+  if (typeof options !== "object" || options === null || Array.isArray(options)) {
+    throw new TypeError("Masking options must be an object.");
+  }
+  for (const key of ["binary", "termsFile", "lang"] as const) {
+    if (options[key] !== undefined && typeof options[key] !== "string") {
+      throw new TypeError(`The ${key} option must be a string.`);
+    }
+  }
   if (options.fields !== undefined && !Array.isArray(options.fields)) {
     throw new TypeError("The fields option must be an array of strings.");
   }
-  const args = ["--json"];
+  if (options.strict !== undefined && typeof options.strict !== "boolean") {
+    throw new TypeError("The strict option must be a boolean.");
+  }
+  const args: string[] = options.strict ? ["--strict"] : [];
   // Attached values cannot become separate flags, even when they start with "-".
   if (options.termsFile !== undefined) args.push(`--terms-file=${options.termsFile}`);
   for (const field of options.fields ?? []) {
     if (typeof field !== "string") throw new TypeError("Each field must be a string.");
     args.push(`--field=${field}`);
   }
-  if (options.ocrAll) args.push("--ocr-all");
   if (options.lang !== undefined) args.push(`--lang=${options.lang}`);
-  if (options.encoding !== undefined && typeof input !== "string") {
-    args.push("--encoding=" + options.encoding);
-  }
-  args.push(...inputArgs);
+  return args;
+}
 
+function runCli<T>(
+  args: string[],
+  binary: string | undefined,
+  parse: (bytes: Buffer) => T,
+  input?: Uint8Array | string,
+  responseStream: "stdout" | "stderr" = "stdout",
+): Promise<T> {
   return new Promise((resolve, reject) => {
     let child: ChildProcess;
     try {
-      child = spawn(options.binary ?? "sumimask", args, {
+      child = spawn(binary ?? "sumimask", args, {
         shell: false,
         windowsHide: true,
-        stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"],
+        stdio: [input === undefined ? "ignore" : "pipe", "pipe", responseStream === "stderr" ? "pipe" : "ignore"],
       });
     } catch {
       reject(new Error("Could not start the Sumimask CLI."));
@@ -115,7 +197,11 @@ function run(
     child.on("error", () => fail("Could not run the Sumimask CLI."));
     child.stdin?.on("error", () => fail("Could not write input to the Sumimask CLI."));
     child.stdout?.on("error", () => fail("Could not read output from the Sumimask CLI."));
-    child.stdout?.on("data", (chunk: Buffer) => {
+    if (responseStream === "stderr") {
+      child.stderr?.on("error", () => fail("Could not read output from the Sumimask CLI."));
+      child.stdout?.on("data", () => fail("The Sumimask CLI returned an unexpected response."));
+    }
+    child[responseStream]?.on("data", (chunk: Buffer) => {
       if (failure) return;
       size += chunk.length;
       if (size > MAX_JSON) {
@@ -138,7 +224,7 @@ function run(
         return;
       }
       try {
-        resolve(parseResult(Buffer.concat(chunks, size)));
+        resolve(parse(Buffer.concat(chunks, size)));
       } catch {
         reject(new Error("The Sumimask CLI returned an invalid or oversized response."));
       }
@@ -153,13 +239,19 @@ function run(
 }
 
 function parseResult(bytes: Buffer): MaskResult {
+  const { text, format, counts, warnings } = parseReport(bytes);
+  if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_OUTPUT) {
+    throw new Error();
+  }
+  return { text, format, counts, warnings };
+}
+
+function parseReport(bytes: Buffer): Omit<MaskResult, "text"> & { text?: unknown } {
   const result: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   if (typeof result !== "object" || result === null) throw new Error();
 
   const { text, format, counts, warnings } = result as Partial<MaskResult>;
   if (
-    typeof text !== "string" ||
-    Buffer.byteLength(text, "utf8") > MAX_OUTPUT ||
     typeof format !== "string" ||
     typeof counts !== "object" ||
     counts === null ||

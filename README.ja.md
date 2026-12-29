@@ -10,18 +10,18 @@ $ printf '氏名：見本 太郎\n連絡先：demo@example.org、090-1234-5678\n
 連絡先：[EMAIL]、[PHONE]
 ```
 
-**外部に共有する前に、必ず出力を目で確認してください。** ルールと文字認識には見落としや誤検出があります。検出がゼロでも匿名性は保証されません。文書や画像からは読み取った文字だけを出力します。原本はそのまま残ります。
+**外部に共有する前に、必ず出力を目で確認してください。** ルールと文字認識には見落としや誤検出があります。検出がゼロでも匿名性は保証されません。画像と PDF は `--redact` で黒塗りしたファイルを作れます。原本には元の情報が残ります。
 
 ## インストール
 
 [リリース](https://github.com/byteflare-co/sumimask/releases) から環境に合うファイルを取得し、チェックサムを照合してください。コマンドは展開した `sumimask` をパスの通ったディレクトリに置きます。安定版 Rust があればソースからもインストールできます。
 
 ```sh
-cargo install --locked --git https://github.com/byteflare-co/sumimask --tag v0.1.0 sumimask
+cargo install --locked --git https://github.com/byteflare-co/sumimask --tag v0.2.0 sumimask
 sumimask --version
 ```
 
-Python 3.11 以降ではリリースの対応する wheel を pip でインストールすると、コマンドも使えます。Rust があれば `python -m pip install "git+https://github.com/byteflare-co/sumimask.git@v0.1.0"` でも導入できます。
+Python 3.11 以降ではリリースの対応する wheel を pip でインストールすると、コマンドも使えます。Rust があれば `python -m pip install "git+https://github.com/byteflare-co/sumimask.git@v0.2.0"` でも導入できます。
 
 PDF には Poppler、画像やスキャンの文字認識には Tesseract と言語データが必要です。macOS と Linux で利用できます。
 
@@ -31,6 +31,21 @@ brew install poppler tesseract tesseract-lang
 # Debian / Ubuntu
 sudo apt-get install poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-jpn
 ```
+
+## 処理モード
+
+| 目的 | コマンド |
+| --- | --- |
+| 画像で検出した文字を黒塗りする | `sumimask --redact --lang jpn+eng --report -o share.png input.jpg` |
+| PDF で検出した行を丸ごと黒塗りする | `sumimask --redact --whole-line --lang jpn+eng -o share.pdf input.pdf` |
+| 伏せ字にしたテキストを抽出する | `sumimask --ocr-all --lang jpn+eng -o review.txt input.pdf` |
+| 本文を出さず検査する | `sumimask --check --report --ocr-all --lang jpn+eng share.pdf` |
+
+どのモードでも `--strict` を加えると、URL、SNS のアカウント、5 桁以上の数字、英数字の識別子候補、ラベル付きの短い暗証番号、敬称付きの氏名などを広めに伏せます。一般のリンクや数字も対象になるため、用途に応じて選んでください。
+
+**黒塗りの仕様**　画像の向きを補正し、透過部分を白背景に合成して、新規の PNG に保存します。PDF は各ページの表示範囲を長辺約 2,400 ピクセルで描画し、元の文字の座標と文字認識の両方を使います。検出した語の画素を黒で塗り、新しい画像だけの PDF に組み直します。元の文字層、リンク、フォーム、署名情報、添付、画像のメタデータは引き継ぎません。用紙の実寸が変わる場合があります。黒塗りには全ページで Tesseract を使います。
+
+単語の一部だけが一致した場合も、その語全体を塗ります。`--whole-line` は文字認識上の行全体を塗ります。件数は黒塗り領域の目安です。検出ゼロでも警告付きで保存するため、目視確認が必要です。顔、署名の画像、QR コード、手書き、小さな文字、文脈のない氏名などは残ることがあります。白紙を含め、元の文字も認識結果も得られないページがあると処理全体が失敗します。黒塗り出力の上限は 64 MiB です。
 
 ## 用途別の例
 
@@ -53,7 +68,7 @@ sumimask --check --report exported.json
 - `--check` は本文を出しません。終了コードは検出なしが 0、検出ありが 1、処理エラーが 2 です。通常のマスク処理は成功時に 0 を返します。
 - `--terms-file` は UTF-8 で1行に1語の辞書を読みます。`--field` は複数指定できます。文字コードは既定で UTF-8 です。`--encoding shift_jis`、`utf-16le`、`utf-16be` も指定できます。
 
-## 対応範囲
+## テキスト処理の対応範囲
 
 | 入力 | 出力と注意点 |
 | --- | --- |
@@ -71,11 +86,14 @@ sumimask --check --report exported.json
 ## Python
 
 ```python
-from sumimask import mask_text, mask_file
+from sumimask import mask_text, mask_file, redact_file, redact_bytes
 
 assert mask_text("連絡先：demo@example.org") == "連絡先：[EMAIL]"
 result = mask_file("customers.csv", fields=["会員番号"], terms=["見本 太郎"])
 print(result.counts)
+report = redact_file("input.pdf", "share.pdf", lang="jpn+eng", strict=True)
+with open("input.jpg", "rb") as source:
+    png, report = redact_bytes(source.read(), "jpeg", lang="jpn+eng", whole_line=True)
 ```
 
 `mask_bytes(data, "csv")` でメモリ上のデータも処理できます。`mask_file` と `mask_bytes` の結果には `text`、`format`、`counts`、`warnings` が含まれます。
@@ -85,19 +103,22 @@ print(result.counts)
 Node.js 20 以降とインストール済みのコマンドを使います。
 
 ```sh
-npm install https://github.com/byteflare-co/sumimask/releases/download/v0.1.0/byteflare-co-sumimask-0.1.0.tgz
+npm install https://github.com/byteflare-co/sumimask/releases/download/v0.2.0/byteflare-co-sumimask-0.2.0.tgz
 ```
 
 ```ts
-import { maskText, maskFile } from "@byteflare-co/sumimask";
+import { maskText, maskFile, redactFile } from "@byteflare-co/sumimask";
 
 const text = await maskText("電話は090-1234-5678です");
 const result = await maskFile("customers.csv", { fields: ["会員番号"] });
+const report = await redactFile("input.pdf", "share.pdf", { lang: "jpn+eng", strict: true });
 ```
 
 ## エージェントから使う
 
 コマンドの導入後、[スキルのフォルダ](.agents/skills/sumimask) をエージェントのスキル置き場にコピーします。Codex では `~/.codex/skills/sumimask/SKILL.md` の位置に置きます。依頼例は次のとおりです。
+
+> $sumimask で申込書.pdf の個人情報を行ごと黒塗りして、確認用.pdf に保存して。日本語と英語を対象にして、本文は表示しないで。
 
 > $sumimask で contacts.csv の個人情報と会員番号を伏せて review.csv に保存して。原文も処理後の本文も表示せず、件数だけ報告して。
 

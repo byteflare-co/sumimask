@@ -9,21 +9,21 @@ $ printf '連絡先は demo@example.org、電話は 090-1234-5678 です。' | s
 連絡先は [EMAIL]、電話は [PHONE] です。
 ```
 
-**Review every result before sharing.** Rules and OCR can miss identifying details or hide ordinary text. An empty report does not prove anonymity. For documents and images, the result is **extracted text only**. Never share the original on the assumption that it was modified.
+**Review every result before sharing.** Rules and OCR can miss identifying details or hide ordinary text. An empty report does not prove anonymity. Choose `--redact` to create a visually blacked-out PNG or PDF. The original still contains the original information.
 
 ## Install
 
 Download an archive for your platform from [Releases](https://github.com/byteflare-co/sumimask/releases), verify its checksum, and put the extracted `sumimask` executable on your `PATH`. Or build the CLI with current stable Rust.
 
 ```sh
-cargo install --locked --git https://github.com/byteflare-co/sumimask --tag v0.1.0 sumimask
+cargo install --locked --git https://github.com/byteflare-co/sumimask --tag v0.2.0 sumimask
 sumimask --version
 ```
 
 Python users can install the matching wheel from the release with `python -m pip install ./sumimask-…whl`. This includes the same command. To build from source with Python 3.11+ and Rust, run the following.
 
 ```sh
-python -m pip install "git+https://github.com/byteflare-co/sumimask.git@v0.1.0"
+python -m pip install "git+https://github.com/byteflare-co/sumimask.git@v0.2.0"
 ```
 
 PDF and image support uses trusted **local** executables on macOS and Linux. Install [Poppler](https://poppler.freedesktop.org/) for PDF and [Tesseract](https://tesseract-ocr.github.io/tessdoc/Command-Line-Usage.html) for OCR. Other formats run without them.
@@ -35,9 +35,26 @@ sudo apt-get install poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr
 brew install poppler tesseract tesseract-lang
 ```
 
+## Choose a mode
+
+| Goal | Command |
+| --- | --- |
+| Cover detected words on a screenshot | `sumimask --redact --report -o share.png capture.jpg` |
+| Cover whole matching lines on every PDF page | `sumimask --redact --whole-line --lang jpn+eng -o share.pdf scan.pdf` |
+| Extract masked text only | `sumimask --ocr-all -o review.txt scan.pdf` |
+| Check without printing the body | `sumimask --check --report --ocr-all share.pdf` |
+
+Add `--strict` to any mode to cover URLs, social handles, digit runs of five or more, possible mixed letter-and-number IDs, some short labeled codes and additional names. This can also hide ordinary links and numbers. For domain-specific terms add `--terms-file` or `--field`.
+
+### Visual redaction
+
+`--redact` needs a new output path. Single PNG, JPEG, TIFF, BMP and WebP images become RGB PNG files with orientation applied, transparency composited on white and original metadata discarded. PDF pages are rendered to the visible crop at about 2,400 pixels on the longest side. The engine checks both word coordinates from Poppler and OCR on each page. It overwrites matched pixels with solid black and creates a new PDF containing only the resulting page images. Original text layers, attachments, interactive forms, links, signatures and accessibility tags are lost. Physical size may change, especially for nonstandard page units. Use the same local OCR language data as the source. Tesseract is required for every visual redaction, including text PDFs.
+
+A match can cover more than the sensitive substring. A word box includes all its pixels. `--whole-line` covers the recognized line containing a match. Counts describe regions and can differ from text mode. A zero-match file can still be written with a warning. Check every page visually. Unrecognized names, handwriting, faces, signatures, QR codes, tiny or rotated text and other identifiers can survive. A page with neither readable native words nor readable OCR, including a blank page, stops the whole operation. Visual output is capped at 64 MiB. Extraction and checking use the text rules below, so their results can differ from visual redaction.
+
 ## Choose an input
 
-| Input | Output | What is processed |
+| Input | Default output | What is processed in text mode |
 | --- | --- | --- |
 | String, stdin, TXT, LOG, MD, Markdown, RST, SRT, VTT | Text | Text rules on the full string, including markup in Markdown |
 | CSV, TSV | Same delimiter | First row as headers, every cell, including quoted multiline values |
@@ -79,6 +96,12 @@ result = mask_bytes(b'{"member_ref":"A17","active":true}', "json", fields=["memb
 assert result.text == '{"member_ref":"[CUSTOM]","active":true}'
 assert result.counts == {"CUSTOM": 1}
 document = mask_file("letter.docx", terms=["Example Family"])
+
+from sumimask import redact_file, redact_bytes
+
+report = redact_file("scan.pdf", "share.pdf", strict=True, lang="jpn+eng")
+with open("screenshot.jpg", "rb") as source:
+    png, report = redact_bytes(source.read(), "jpeg", whole_line=True)
 ```
 
 `mask_file` only reads its input. `mask_bytes` and `mask_file` return a `MaskResult` with text, output format, counts and warnings. Use `lang="jpn+eng"` and `ocr_all=True` for mixed PDFs. Processing errors raise `MaskError`.
@@ -88,20 +111,21 @@ document = mask_file("letter.docx", terms=["Example Family"])
 Use Node.js 20+ with the CLI on `PATH`, or pass a trusted executable path in `binary`. The [Node package](typescript/README.md) starts the local CLI with no shell. It has no runtime npm dependencies.
 
 ```sh
-npm install https://github.com/byteflare-co/sumimask/releases/download/v0.1.0/byteflare-co-sumimask-0.1.0.tgz
+npm install https://github.com/byteflare-co/sumimask/releases/download/v0.2.0/byteflare-co-sumimask-0.2.0.tgz
 ```
 
 ```ts
-import { maskBytes, maskFile, maskText } from "@byteflare-co/sumimask";
+import { maskBytes, maskFile, maskText, redactFile } from "@byteflare-co/sumimask";
 
 const text = await maskText("Call 090-1234-5678");
 const rows = await maskBytes(Buffer.from("name,plan\nExample,basic\n"), "csv");
 const pdf = await maskFile("scan.pdf", { ocrAll: true, lang: "jpn+eng" });
+const report = await redactFile("scan.pdf", "share.pdf", { strict: true, lang: "jpn+eng" });
 ```
 
 ## Rust
 
-Add `sumimask = { git = "https://github.com/byteflare-co/sumimask", tag = "v0.1.0" }` to your dependencies.
+Add `sumimask = { git = "https://github.com/byteflare-co/sumimask", tag = "v0.2.0" }` to your dependencies.
 
 ```rust
 use sumimask::{mask_text, mask_bytes, Options};
@@ -114,6 +138,8 @@ fn main() -> sumimask::Result<()> {
     Ok(())
 }
 ```
+
+For pixel output use `redact_file(input, output, &options, whole_line)` or `redact_bytes(data, "png", &options, whole_line)`. The latter returns a byte vector and a report.
 
 ## Agent skill
 
@@ -128,7 +154,7 @@ The skill uses file paths, a separate destination and a check pass. It instructs
 - Built-in rules cover common email addresses, Japanese and international phone formats, Japanese postal codes and 12-digit personal number patterns, Luhn-valid payment card candidates, IPv4, IPv6, MAC addresses, and US SSN patterns. Full-width ASCII is handled. Names, addresses and dates of birth rely on context such as labels, Japanese honorifics or recognized field names. Use literal terms for unlabeled names. Matching is deterministic and has no reversible lookup table.
 - A sensitive field masks its entire value, even a nested object. Null and empty strings stay empty. Additional field names ignore case, width and punctuation. Long numeric scalars can become `[ID]`, including timestamps. Counts are replacements, not distinct people. The [rules](src/detect.rs) and [tests](tests/engine.rs) show examples.
 - Duplicate or colliding keys, ambiguous CSV quotation, row-width mismatches and formula-like spreadsheet cells can fail the whole operation. Output is intended as data. Avoid executing it as markup or code.
-- The byte limits are 32 MiB for files, 4 MiB for text or extracted bodies and 16 MiB for output text. Office archives allow 2,048 entries and 64 MiB expanded. Images allow 12 megapixels and 8,192 pixels per side. PDFs allow 32 pages. A blank or unreadable page can fail the entire input. OCR defaults to English. Document layout, hidden data and transcription fidelity are not guaranteed.
+- The byte limits are 32 MiB for input files, 4 MiB for text or extracted bodies and 16 MiB for output text. Office archives allow 2,048 entries and 64 MiB expanded. Images allow 12 megapixels and 8,192 pixels per side. PDFs allow 32 pages. A blank or unreadable page can fail the entire input. OCR defaults to English. Document layout, hidden data and transcription fidelity are not guaranteed.
 - Use an isolated environment with memory, time and network limits when processing untrusted files. The library runs in the caller's process. It does not sandbox parsers or third-party executables. Review [security guidance](SECURITY.md) before deployment.
 
 ## Development
