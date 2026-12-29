@@ -106,9 +106,18 @@ impl Projection {
     }
 }
 
+#[cfg(test)]
 pub(super) fn find_hits(lines: &[Line], masker: &Masker, whole_line: bool) -> Result<Vec<Hit>> {
+    find_page_hits(lines, masker, whole_line, false).map(|(hits, _)| hits)
+}
+
+pub(super) fn find_page_hits(
+    lines: &[Line],
+    masker: &Masker,
+    whole_line: bool,
+    mut pending: bool,
+) -> Result<(Vec<Hit>, bool)> {
     let mut hits = Vec::new();
-    let mut pending = false;
     for line in lines {
         let mut spaced = Projection {
             text: String::new(),
@@ -130,7 +139,7 @@ pub(super) fn find_hits(lines: &[Line], masker: &Masker, whole_line: bool) -> Re
         if pending && !line.is_empty() {
             matches.push((0..line.len(), "CUSTOM"));
         }
-        pending = masker.custom_value_start(&spaced.text) == Some(spaced.text.len());
+        pending = masker.pending_field(&spaced.text);
         // A literal term may cross a field boundary or include punctuation.
         if masker.has_terms() {
             let mut joined = Projection {
@@ -141,7 +150,23 @@ pub(super) fn find_hits(lines: &[Line], masker: &Masker, whole_line: bool) -> Re
             for word in line {
                 joined.push(&word.text, "");
             }
-            for view in [&spaced, &joined] {
+            let mut punctuation = Projection {
+                text: String::new(),
+                words: Vec::new(),
+                gaps: Vec::new(),
+            };
+            for word in line {
+                let sep = if punctuation
+                    .text
+                    .ends_with([';', '；', '|', '｜', ':', '：', '=', '＝'])
+                {
+                    ""
+                } else {
+                    " "
+                };
+                punctuation.push(&word.text, sep);
+            }
+            for view in [&spaced, &joined, &punctuation] {
                 for (from, to, kind) in masker.term_spans(&view.text)? {
                     matches.push((view.word_range(from..to), kind));
                 }
@@ -228,7 +253,7 @@ pub(super) fn find_hits(lines: &[Line], masker: &Masker, whole_line: bool) -> Re
             kind,
         }));
     }
-    Ok(hits)
+    Ok((hits, pending))
 }
 
 fn find_label(
@@ -550,6 +575,11 @@ mod tests {
             ranges(&line(&["山", "田", "太", "郎様"]), &masker)?,
             [(0, 38, "NAME")]
         );
+        let multi = Masker::new(&["Alpha;Beta Gamma".into()], &[])?;
+        assert_eq!(
+            ranges(&line(&["Alpha;", "Beta", "Gamma"]), &multi)?,
+            [(0, 28, "CUSTOM")]
+        );
         let m = Masker::new(&["Alpha;Beta".into()], &[])?;
         for whole in [false, true] {
             let hits = find_hits(&[line(&["Alpha;", "Beta"])], &m, whole)?;
@@ -567,6 +597,17 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].kind, "CUSTOM");
         assert_eq!(found[0].rect, rows[1][0].rect);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_field_at_page_boundary_protects_next_value() -> Result<()> {
+        let m = Masker::new(&[], &["member_ref".into()])?;
+        let (_, pending) = find_page_hits(&[line(&["member_ref::"])], &m, false, false)?;
+        assert!(pending);
+        let (found, remaining) = find_page_hits(&[line(&["AX7"])], &m, false, pending)?;
+        assert_eq!(found.len(), 1);
+        assert!(!remaining);
         Ok(())
     }
 

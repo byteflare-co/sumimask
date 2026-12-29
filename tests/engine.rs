@@ -242,3 +242,16 @@ fn adjacent_xml_and_html_fields_do_not_hide_a_phone() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn formatted_xml_contact_before_adjacent_quantity() -> Result<()> {
+    for body in [
+        "demo<b>@example.org</b>",
+        "de<b>mo@</b>example.org",
+        "demo@example.org",
+    ] {
+        let doc = format!("<r><contact>{body}</contact><qty>2</qty></r>");
+        assert_eq!(process(&doc, "xml")?.text, "[EMAIL]2");
+    }
+    Ok(())
+}

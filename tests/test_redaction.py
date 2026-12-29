@@ -529,3 +529,23 @@ def test_pin_checks_and_active_output_refusal(tmp_path):
         dst = tmp_path / f"result.{ext}"
         assert_failure(run_cli("-o", dst, data=b"demo"))
         assert not dst.exists()
+
+
+def test_custom_field_across_pdf_page_break(tmp_path):
+    source = tmp_path / "pages.pdf"
+    doc = canvas.Canvas(str(source), pagesize=(550, 250))
+    for value in ("Member:", "AX7"):
+        doc.setFont("Helvetica", 34)
+        doc.drawString(60, 140, value)
+        doc.showPage()
+    doc.save()
+    probe = run_cli("--check", "--report", "--field", "Member", source)
+    assert probe.returncode == 1 and not probe.stdout
+    assert json.loads(probe.stderr)["counts"] == {"CUSTOM": 1}
+    result = run_cli("--field", "Member", source)
+    assert b"AX7" not in result.stdout and b"[CUSTOM]" in result.stdout
+    out = tmp_path / "masked.pdf"
+    response = redact(source, out, "--field", "Member")
+    assert response.returncode == 0
+    assert json.loads(response.stderr)["counts"].get("CUSTOM", 0) >= 1
+    assert_solid(render_page(out, 2), (65, 92, 118, 104))

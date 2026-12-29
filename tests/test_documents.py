@@ -179,3 +179,27 @@ def test_missing_secondary_ocr_language_is_an_error():
     sample().save(data, "png")
     with pytest.raises(MaskError, match="language"):
         mask_bytes(data.getvalue(), "png", lang="eng+absentFixtureLanguage")
+
+
+def test_labelled_value_in_the_next_word_paragraph():
+    doc = Document()
+    doc.add_paragraph("member_ref:")
+    doc.add_paragraph("AX7")
+    result = mask_bytes(serialized(doc), "docx", fields=["member_ref"])
+    assert "AX7" not in result.text and result.counts == {"CUSTOM": 1}
+
+
+def test_html_and_email_inline_values_and_nonbreaking_spaces():
+    html = (
+        "<p><a>demo@example.org</a><span>3</span></p>"
+        "<p><span>090-1234-5678</span><time>12:30</time></p>"
+        "<p>氏名：&nbsp;見本&nbsp;太郎</p>"
+        "<p>生年月日：&nbsp;1990/01/02</p>"
+        "<p>090&nbsp;1234&nbsp;5678</p>"
+    )
+    msg = EmailMessage()
+    msg.set_content(html, subtype="html")
+    for raw, fmt in [(html.encode(), "html"), (msg.as_bytes(), "eml")]:
+        out = mask_bytes(raw, fmt)
+        assert out.counts == {"EMAIL": 1, "PHONE": 2, "NAME": 1, "DOB": 1}
+        assert all(x not in out.text for x in ["demo", "090", "見本", "太郎", "1990"])

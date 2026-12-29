@@ -95,7 +95,8 @@ fn extract_pdf(
         let masked = merge_views(page, &recognized, masker)?;
         append_page(&mut result, &masked)?;
     }
-    Ok(result)
+    // Preserve context for a field label at the bottom of a page.
+    masker.mask(&result)
 }
 
 // Match each view in its original order before deduplicating lines. A label
@@ -111,8 +112,14 @@ fn merge_views(native: &str, ocr: &str, masker: &mut Masker) -> Result<String> {
     let mut seen = BTreeMap::<&str, VecDeque<usize>>::new();
     let mut text = String::new();
     let mut merged = Vec::new();
+    let mut values = std::collections::BTreeSet::new();
     for (source, original) in [(native, true), (ocr, false)] {
         let spans = masker.spans(source)?;
+        for &(start, end, kind) in &spans {
+            if matches!(kind, "CUSTOM" | "NAME" | "ID" | "ADDRESS" | "DOB") {
+                values.insert(source[start..end].trim());
+            }
+        }
         let mut pos = 0;
         for row in source.split_inclusive('\n') {
             let line = row.trim_end_matches('\n');
@@ -151,6 +158,20 @@ fn merge_views(native: &str, ocr: &str, masker: &mut Masker) -> Result<String> {
                 }
             }
             pos += row.len();
+        }
+    }
+    // A native label may be followed by a value only present in the scan.
+    merged.extend(masker.spans(&text)?);
+    // A detected field may be present as a bare value in the other
+    // representation, e.g. an OCR line that lost its heading.
+    values.remove("");
+    if !values.is_empty() {
+        let terms = aho_corasick::AhoCorasick::new(values).map_err(|_| TOOL_LIMIT)?;
+        for found in terms.find_overlapping_iter(&text) {
+            if merged.len() >= 400_000 {
+                return Err(TOOL_LIMIT);
+            }
+            merged.push((found.start(), found.end(), "CUSTOM"));
         }
     }
     masker.mask_ranges(&text, merged)
@@ -666,6 +687,9 @@ mod tests {
     #[test]
     fn preserves_field_context_in_both_views() -> Result<()> {
         for (native, ocr) in [
+            ("member_ref: AX7", "AX7"),
+            ("AX7", "member_ref: AX7"),
+            ("member_ref:", "AX7"),
             ("AX7", "member_ref:\nAX7"),
             ("member_ref:\nAX7", "AX7"),
             ("member_ref:\nFooter", "member_ref:\nAX7"),

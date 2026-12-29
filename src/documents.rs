@@ -13,7 +13,7 @@ pub(crate) fn require_text(text: &str) -> Result<()> {
     Ok(())
 }
 
-fn html(input: &str) -> Result<String> {
+fn html(input: &str, m: &mut Masker) -> Result<String> {
     require_text(input)?;
     if !input.contains('<') || input.bytes().filter(|b| *b == b'<').count() > 100_000 {
         return Err(INVALID);
@@ -21,6 +21,8 @@ fn html(input: &str) -> Result<String> {
     let parsed = Html::parse_document(input);
     let mut text = String::new();
     let mut skip = 0;
+    let mut stack = Vec::new();
+    let mut ranges = std::collections::BTreeSet::new();
     for edge in parsed.tree.root().traverse() {
         let (node, opening) = match edge {
             Edge::Open(node) => (node, true),
@@ -28,6 +30,14 @@ fn html(input: &str) -> Result<String> {
         };
         match node.value() {
             Node::Element(e) => {
+                if opening {
+                    stack.push(text.len());
+                } else {
+                    let from = stack.pop().ok_or(INVALID)?;
+                    if from < text.len() {
+                        ranges.insert((from, text.len()));
+                    }
+                }
                 if matches!(
                     e.name(),
                     "script"
@@ -91,17 +101,23 @@ fn html(input: &str) -> Result<String> {
                     text.push('\n');
                 }
             }
-            Node::Text(s) if opening && skip == 0 => text.push_str(s),
+            Node::Text(s) if opening && skip == 0 => {
+                let from = text.len();
+                text.push_str(s);
+                if !s.trim().is_empty() {
+                    ranges.insert((from, text.len()));
+                }
+            }
             _ => {}
         }
     }
     require_text(&text)?;
-    Ok(text.trim().to_owned())
+    mask_fragments(&text, ranges, m)
 }
 
 pub(crate) fn markup(input: &str, fmt: &str, m: &mut Masker) -> Result<String> {
     if fmt == "html" {
-        return m.mask(&html(input)?);
+        return html(input, m);
     }
     let doc = roxmltree::Document::parse_with_options(
         input,
@@ -114,11 +130,13 @@ pub(crate) fn markup(input: &str, fmt: &str, m: &mut Masker) -> Result<String> {
     let mut text = String::new();
     let mut skip_until = 0;
     let mut fragments = Vec::new();
+    let mut elements = Vec::new();
     for node in doc.descendants() {
         if node.range().start < skip_until {
             continue;
         }
         if node.is_element() {
+            elements.push(node.range());
             if let Some(kind) = m.field_kind(node.tag_name().name()) {
                 if node
                     .descendants()
@@ -133,22 +151,51 @@ pub(crate) fn markup(input: &str, fmt: &str, m: &mut Masker) -> Result<String> {
             let start = text.len();
             text.push_str(part);
             if !part.trim().is_empty() {
-                fragments.push(start..text.len());
+                fragments.push((node.range(), start..text.len()));
             }
         }
     }
     require_text(&text)?;
     // Check both the joined inline runs and the original text nodes. A
     // quantity in a sibling element must not invalidate an adjacent phone.
-    let mut spans = m.spans(&text)?;
+    let mut ranges = std::collections::BTreeSet::new();
     if fragments.len() > 1 {
-        for range in fragments {
-            for (start, end, kind) in m.spans(&text[range.clone()])? {
-                spans.push((range.start + start, range.start + end, kind));
+        // Keep each element's joined text as well. This catches an identifier
+        // split by inline formatting immediately before a sibling quantity.
+        for (_, range) in &fragments {
+            ranges.insert((range.start, range.end));
+        }
+        for element in elements {
+            let a = fragments.partition_point(|(source, _)| source.start < element.start);
+            let b = fragments.partition_point(|(source, _)| source.start < element.end);
+            if a < b {
+                ranges.insert((fragments[a].1.start, fragments[b - 1].1.end));
             }
         }
     }
-    Ok(m.mask_ranges(&text, spans)?.trim().to_owned())
+    mask_fragments(&text, ranges, m)
+}
+
+fn mask_fragments(
+    text: &str,
+    ranges: std::collections::BTreeSet<(usize, usize)>,
+    m: &mut Masker,
+) -> Result<String> {
+    let mut spans = m.spans(text)?;
+    let mut budget = MAX_TEXT * 4;
+    for (a, b) in ranges {
+        if a == 0 && b == text.len() {
+            continue;
+        }
+        budget = budget.checked_sub(b - a).ok_or(INVALID)?;
+        for (start, end, kind) in m.spans(&text[a..b])? {
+            if spans.len() >= 400_000 {
+                return Err(INVALID);
+            }
+            spans.push((a + start, a + end, kind));
+        }
+    }
+    Ok(m.mask_ranges(text, spans)?.trim().to_owned())
 }
 
 pub(crate) fn email(bytes: &[u8], m: &mut Masker) -> Result<String> {
@@ -169,7 +216,7 @@ pub(crate) fn email(bytes: &[u8], m: &mut Masker) -> Result<String> {
         }
         let text = match &part.body {
             PartType::Text(text) => text.to_string(),
-            PartType::Html(text) => html(text)?,
+            PartType::Html(text) => html(text, m)?,
             _ => continue,
         };
         if !body.is_empty() {

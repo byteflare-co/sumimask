@@ -111,7 +111,8 @@ pub fn redact_bytes(
     };
     let deadline = Instant::now() + visual::DOCUMENT_TIMEOUT;
     let masker = Masker::new(&options.terms, &options.fields)?.with_strict(options.strict);
-    let context = Context {
+    let mut context = Context {
+        pending: false,
         masker,
         lang: &options.lang,
         whole_line,
@@ -185,6 +186,7 @@ pub fn redact_bytes(
 }
 
 struct Context<'a> {
+    pending: bool,
     masker: Masker,
     lang: &'a str,
     whole_line: bool,
@@ -192,7 +194,7 @@ struct Context<'a> {
 }
 impl Context<'_> {
     fn redact_page(
-        &self,
+        &mut self,
         image: &mut RgbImage,
         native: &[Line],
         report: &mut RedactionReport,
@@ -211,8 +213,12 @@ impl Context<'_> {
         if recognized.is_empty() && native.is_empty() {
             return Err(MaskError("no text found on visual page"));
         }
-        let exact = lines::find_hits(native, &self.masker, self.whole_line)?;
-        let ocr = lines::find_hits(&recognized, &self.masker, self.whole_line)?;
+        let (exact, native_pending) =
+            lines::find_page_hits(native, &self.masker, self.whole_line, self.pending)?;
+        let (ocr, ocr_pending) =
+            lines::find_page_hits(&recognized, &self.masker, self.whole_line, self.pending)?;
+        self.pending =
+            (!native.is_empty() && native_pending) || (!recognized.is_empty() && ocr_pending);
         if exact.len() + ocr.len() > MAX_REGIONS {
             return Err(crate::LARGE);
         }

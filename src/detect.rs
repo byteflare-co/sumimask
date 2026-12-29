@@ -37,6 +37,7 @@ pub(crate) struct Masker {
     pub(crate) counts: BTreeMap<String, usize>,
     terms: Option<AhoCorasick>,
     fields: BTreeSet<String>,
+    max_field_len: usize,
     rules: &'static Rules,
     strict: bool,
 }
@@ -85,10 +86,31 @@ impl Masker {
         Ok(Self {
             counts: BTreeMap::new(),
             terms,
+            max_field_len: fields.iter().map(String::len).max().unwrap_or(0),
             fields,
             rules,
             strict: false,
         })
+    }
+
+    // Normalize each token once and stop when even the longest configured
+    // label cannot match. Long rows often contain thousands of spaces.
+    fn ends_in_custom_label(&self, prefix: &str) -> bool {
+        let mut suffix = String::new();
+        for word in prefix.split_whitespace().rev() {
+            if word.len() > 2048 {
+                break;
+            }
+            let key = self.rules.field_key(word);
+            if key.len() + suffix.len() > self.max_field_len {
+                break;
+            }
+            suffix.insert_str(0, &key);
+            if self.fields.contains(&suffix) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Position after a user-specified label, shared by extraction and redaction.
@@ -104,15 +126,15 @@ impl Masker {
         {
             if matches!(ch, ':' | '：' | '=' | '＝') {
                 let prefix = line[segment..pos].trim_end();
-                let mut starts = prefix
-                    .char_indices()
-                    .rev()
-                    .filter_map(|(i, c)| c.is_whitespace().then_some(i + c.len_utf8()))
-                    .chain([0]);
-                if starts.any(|i| {
-                    prefix.len() - i <= 2048 && self.field_kind(&prefix[i..]) == Some(CUSTOM)
-                }) {
-                    return Some(line.len() - line[pos + ch.len_utf8()..].trim_start().len());
+                if self.ends_in_custom_label(prefix) {
+                    return Some(
+                        line.len()
+                            - line[pos..]
+                                .trim_start_matches(|c: char| {
+                                    c.is_whitespace() || matches!(c, ':' | '：' | '=' | '＝')
+                                })
+                                .len(),
+                    );
                 }
             }
             segment = pos + ch.len_utf8();
@@ -127,18 +149,43 @@ impl Masker {
             .then(|| line.len() - rest.trim_start().len())
     }
 
+    pub(crate) fn pending_field(&self, line: &str) -> bool {
+        if self.fields.is_empty() {
+            return false;
+        }
+        let label = line
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | '=' | '＝'));
+        if label.len() == line.trim_end().len() {
+            return self.custom_value_start(line) == Some(line.len());
+        }
+        let key = label
+            .rsplit([';', '；', '|', '｜', ':', '：', '=', '＝'])
+            .next()
+            .unwrap_or("");
+        self.ends_in_custom_label(key)
+    }
+
     fn collect_fields(&self, text: &str, matches: &mut Vec<Span>) -> Result<()> {
         let mut offset = 0;
         let mut pending = false;
-        for row in text.split_inclusive(['\n', ';', '；', '|', '｜']) {
-            let line = row.trim_end_matches([';', '；', '|', '｜']).trim_end();
+        // A pipe embedded in an identifier is data, e.g. "AX|B7".
+        let boundaries = text
+            .match_indices(['\n', ';', '；', '|', '｜'])
+            .filter(|(i, sep)| {
+                *sep == "\n"
+                    || (text[..*i].ends_with(char::is_whitespace)
+                        && text[*i + sep.len()..].starts_with(char::is_whitespace))
+            })
+            .chain([(text.len(), "")]);
+        for (end, sep) in boundaries {
+            let line = text[offset..end].trim_end();
             if !line.is_empty() {
                 let value_start = if pending {
                     Some(line.len() - line.trim_start().len())
                 } else {
                     self.custom_value_start(line)
                 };
-                pending = value_start == Some(line.len());
+                pending = self.pending_field(line);
                 if let Some(start) = value_start.filter(|&s| s < line.len()) {
                     let value = &line[start..];
                     if value != "[CUSTOM]" {
@@ -146,7 +193,7 @@ impl Masker {
                     }
                 }
             }
-            offset += row.len();
+            offset = end + sep.len();
         }
         Ok(())
     }
@@ -417,16 +464,18 @@ impl Masker {
         text: &str,
         mut ranges: Vec<(usize, usize, &'static str)>,
     ) -> Result<String> {
-        if ranges.len() > MAX_MATCHES {
-            return Err(MaskError("too many matches"));
-        }
         ranges.sort_by_key(|range| range.0);
+        let mut count = 0;
         let mut output = String::with_capacity(text.len().min(MAX_TEXT));
         let mut cursor = 0;
         for (start, end, kind) in ranges {
             if start < cursor {
                 cursor = cursor.max(end);
                 continue;
+            }
+            count += 1;
+            if count > MAX_MATCHES {
+                return Err(MaskError("too many matches"));
             }
             output.push_str(&text[cursor..start]);
             output.push('[');
@@ -481,10 +530,15 @@ impl Masker {
             let until = labels.peek().map_or(text.len(), |next| next.start());
             if let Some(value) = self.rules.name_value.find(&text[after..until]) {
                 let mut end = after + value.end();
-                if text[end..].starts_with(|c: char| c.is_ascii_digit() || matches!(c, ':' | '=')) {
-                    if let Some((prefix, _)) = value.as_str().rsplit_once(char::is_whitespace) {
+                if let Some((prefix, last)) = value.as_str().rsplit_once(char::is_whitespace) {
+                    if text[end..].starts_with(|c: char| c.is_ascii_digit())
+                        || (text[end..].starts_with([':', '=']) && self.field_kind(last).is_some())
+                    {
                         end = after + prefix.trim_end_matches([',', ' ', '\t']).len();
                     }
+                }
+                if let Some(reading) = self.rules.name_reading.find(&text[end..]) {
+                    end += reading.end();
                 }
                 if end > after && valid_name(text, after, end) {
                     push_match(matches, offset, after, end, NAME, 1)?;
@@ -520,7 +574,9 @@ impl Masker {
                     }
                 }
             } else {
-                for value in rule.pattern.find_iter(text) {
+                let mut next = 0;
+                while let Some(value) = rule.pattern.find_at(text, next) {
+                    next = value.end();
                     if (rule.valid)(text, value.start(), value.end()) {
                         let mut from = value.start();
                         if rule.kind == EMAIL {
@@ -535,6 +591,10 @@ impl Masker {
                             }
                         }
                         push_match(matches, offset, from, value.end(), rule.kind, priority)?;
+                    } else if matches!(rule.kind, PHONE | IP | CARD | MY_NUMBER) {
+                        // A rejected candidate can straddle a timestamp and
+                        // the start of a valid value. These patterns begin in ASCII.
+                        next = value.start() + 1;
                     }
                 }
             }
@@ -594,7 +654,7 @@ fn fold_width(text: &str) -> Cow<'_, str> {
     if !text.chars().any(|ch| {
         matches!(
             ch,
-            '\u{3000}' | '\u{ff01}'..='\u{ff5e}' | '‐' | '‑' | '‒' | '–' | '−'
+            '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{3000}' | '\u{ff01}'..='\u{ff5e}' | '‐' | '‑' | '‒' | '–' | '−'
         )
     }) {
         return Cow::Borrowed(text);
@@ -602,7 +662,7 @@ fn fold_width(text: &str) -> Cow<'_, str> {
     Cow::Owned(
         text.chars()
             .map(|ch| match ch {
-                '\u{3000}' => ' ',
+                '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{3000}' => ' ',
                 '‐' | '‑' | '‒' | '–' | '−' => '-',
                 '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
                 _ => ch,
@@ -633,6 +693,7 @@ struct Rules {
     strict_protected: Regex,
     name_label: Regex,
     name_value: Regex,
+    name_reading: Regex,
     detectors: Vec<Rule>,
     strict: Vec<Rule>,
     url: Regex,
@@ -759,7 +820,7 @@ impl Rules {
         )?;
         rule(
             NAME,
-            r"(?P<value>[\p{Han}々]{1,4}[ \t][\p{Han}々]{1,4}|[\p{Han}々]{2,6})(?:様|さま|さん|氏)",
+            r"(?P<value>[\p{Han}々]{1,4}[ \t]+[\p{Han}々]{1,4}|[\p{Han}々]{2,6})[ \t]*(?:様|さま|さん|氏)",
             true,
             valid_honorific,
         )?;
@@ -829,7 +890,7 @@ impl Rules {
         rule(NUMBER, r"[0-9]{5,}", false, |_, _, _| true)?;
         rule(
             NAME,
-            r"(?P<value>(?:[\p{Han}々\p{Katakana}ー]{1,12}|\p{Hiragana}{2,8})[ \t・]+(?:[\p{Han}々\p{Katakana}ー]{1,12}|\p{Hiragana}{2,8})|[\p{Han}々\p{Katakana}ー]{2,12})(?:様|さま|さん|氏|殿|先生|君|くん|ちゃん)",
+            r"(?P<value>(?:[\p{Han}々\p{Katakana}ー]{1,12}|\p{Hiragana}{2,8})[ \t・]+(?:[\p{Han}々\p{Katakana}ー]{1,12}|\p{Hiragana}{2,8})|[\p{Han}々\p{Katakana}ー]{2,12})[ \t]*(?:様|さま|さん|氏|殿|先生|君|くん|ちゃん)",
             true,
             valid_strict_honorific,
         )?;
@@ -844,8 +905,9 @@ impl Rules {
             name_label: compile(
                 r"(?i:(?:(?:full|first|last|given|family|customer|guest|legal)[ _-]*)?name|氏名(?:\(漢字\))?|姓名|お名前|名前|フリガナ|ふりがな|顧客名|担当者名)[ \t]{0,8}(?:[:=]|は)[ \t]{0,8}",
             )?,
+            name_reading: compile(r"^[ \t]*[(（][\p{Hiragana}\p{Katakana}ーｰﾞﾟ・ \t]+[)）]")?,
             name_value: compile(
-                r"^(?:[\p{Han}\p{Hiragana}\p{Katakana}々ーｰﾞﾟ]+(?:[ \t・]+[\p{Han}\p{Hiragana}\p{Katakana}々ーｰﾞﾟ]+){0,3}|(?:\p{Latin}\.|\p{Latin}[\p{Latin}\p{M}'’-]*)(?:,?[ \t]+(?:\p{Latin}\.|\p{Latin}[\p{Latin}\p{M}'’-]*))*)",
+                r"^(?:[\p{Han}\p{Hiragana}\p{Katakana}々ーｰﾞﾟ]+(?:[ \t・]+[\p{Han}\p{Hiragana}\p{Katakana}々ーｰﾞﾟ]+){0,3}|(?:\p{Latin}\.|\p{Latin}[\p{Latin}\p{M}'’-]*)(?:(?:,[ \t]*|[ \t]+)(?:\p{Latin}\.|\p{Latin}[\p{Latin}\p{M}'’-]*))*)",
             )?,
             strict_protected: compile(&format!(r"{BASE_MARKERS}|\[(?:URL|NUMBER|HANDLE)\]"))?,
             detectors,
@@ -1122,6 +1184,7 @@ fn valid_ip(text: &str, start: usize, end: usize) -> bool {
     let after = tail.first().copied();
     if before.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == b'_')
         || (before == Some(b':')
+            && !text[start..end].contains('.')
             && text
                 .as_bytes()
                 .get(start.wrapping_sub(2))
@@ -1323,6 +1386,43 @@ mod tests {
                 "日付：12/30 会員番号：[CUSTOM]"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn labels_before_punctuation_and_following_lines() -> Result<()> {
+        let mut m = Masker::new(&[], &["member_ref".into()])?;
+        assert_eq!(
+            m.mask("Name: Alice Smith: confirmed")?,
+            "Name: [NAME]: confirmed"
+        );
+        assert_eq!(m.mask("Name: Smith,John")?, "Name: [NAME]");
+        for raw in [
+            "member_ref::\nAX7",
+            "member_ref=AX7 member_ref=\nBZ9",
+            "member_ref = : \nAX7",
+        ] {
+            let masked = m.mask(raw)?;
+            assert!(!masked.contains("AX7") && !masked.contains("BZ9"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_after_date_and_honorific_spacing() -> Result<()> {
+        let mut m = Masker::new(&[], &["member_ref".into()])?;
+        for prefix in ["2026-01-05", "10:02:07", "サンプルビル101"] {
+            assert_eq!(
+                m.mask(&format!("{prefix} 090-1234-5678"))?,
+                format!("{prefix} [PHONE]")
+            );
+        }
+        assert_eq!(m.mask("0001 4111-1111-1111-1111")?, "0001 [CARD]");
+        assert_eq!(m.mask("0001 1234-5678-9012")?, "0001 [MY_NUMBER]");
+        assert_eq!(m.mask("12:192.0.2.1")?, "12:[IP]");
+        assert_eq!(m.mask("見本 太郎 様\n見本　様")?, "[NAME] 様\n[NAME]　様");
+        assert_eq!(m.mask("氏名：見本 太郎（ミホン タロウ）")?, "氏名：[NAME]");
+        assert_eq!(m.mask("member_ref: AX|B7")?, "member_ref: [CUSTOM]");
         Ok(())
     }
 
