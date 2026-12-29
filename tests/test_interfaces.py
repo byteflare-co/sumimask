@@ -67,6 +67,14 @@ def test_dictionary_and_pipe(tmp_path):
         mask_text(text, terms="A+B")
 
 
+def test_rejects_fifos_without_waiting_for_a_writer(tmp_path):
+    pipe = tmp_path / "input.txt"
+    os.mkfifo(pipe)
+    for args in ([pipe], ["--terms-file", pipe]):
+        proc = run(*args)
+        assert proc.returncode == 2 and not proc.stdout
+
+
 def test_new_file_atomic_no_clobber_and_private_mode(tmp_path):
     path = tmp_path / "input.txt"
     path.write_text(EMAIL, encoding="utf-8")

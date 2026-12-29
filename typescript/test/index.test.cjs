@@ -83,3 +83,20 @@ test("shares the same structured result as Python and Rust", async () => {
 test("a text string is UTF-8 even when a file encoding is configured", async () => {
   assert.equal(await maskText(address, { binary, encoding: "utf-16le" }), "[EMAIL]");
 });
+
+test("invalid options cannot silently skip a requested field or change modes", async () => {
+  const input = Buffer.from("account\nExample\n");
+  for (const fields of ["account", ["account", 0], Array(1), null]) {
+    await assert.rejects(maskBytes(input, "csv", { binary, fields }), TypeError);
+  }
+  for (const invalid of [null, "account", [], { binary: 1 }, { termsFile: [] },
+    { ocrAll: "false" }, { lang: false }, { encoding: null }]) {
+    await assert.rejects(maskText(address, invalid), TypeError);
+  }
+});
+
+test("file input never treats a dash as empty stdin", async () => {
+  for (const path of ["-", "", undefined, 1]) {
+    await assert.rejects(maskFile(path, options), TypeError);
+  }
+});

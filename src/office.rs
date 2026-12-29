@@ -780,6 +780,7 @@ fn decode_spreadsheet_string(text: &str) -> Result<String> {
         }
     }
     out.push_str(rest);
+    crate::check_controls(&out)?;
     Ok(out)
 }
 

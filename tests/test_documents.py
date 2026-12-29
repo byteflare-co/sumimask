@@ -65,6 +65,14 @@ def test_xlsx_sparse_multisheet():
     assert "123" in result.text and "[EMAIL]" in result.text and "[NAME]" in result.text
 
 
+@pytest.mark.parametrize("escape", ["_x0000_", "_x001B_"])
+def test_xlsx_rejects_escaped_control_characters(escape):
+    book = Workbook()
+    book.active.append([f"demo@{escape}example.org"])
+    with pytest.raises(MaskError):
+        mask_bytes(serialized(book), "xlsx")
+
+
 def test_mail_selects_body_and_drops_opaque_parts():
     mail = EmailMessage()
     mail["From"] = "HeaderCanary <sender@example.net>"

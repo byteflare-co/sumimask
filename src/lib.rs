@@ -103,13 +103,18 @@ fn decode<'a>(data: &'a [u8], encoding: &str) -> Result<Cow<'a, str>> {
     if text.len() > MAX_TEXT {
         return Err(LARGE);
     }
+    check_controls(&text)?;
+    Ok(text)
+}
+
+fn check_controls(text: &str) -> Result<()> {
     if text
         .chars()
         .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n' | '\u{c}'))
     {
         return Err(ENCODING);
     }
-    Ok(text)
+    Ok(())
 }
 
 /// Mask a string with the built-in rules. For dictionaries and a report,
@@ -131,10 +136,18 @@ pub(crate) fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>> {
 }
 
 fn read_path(path: &Path, limit: usize) -> Result<Vec<u8>> {
-    if !path.is_file() {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Reject a FIFO without waiting for a writer, even if the path changed.
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path).map_err(|_| READ)?;
+    if !file.metadata().map_err(|_| READ)?.is_file() {
         return Err(READ);
     }
-    let file = File::open(path).map_err(|_| READ)?;
     read_bounded(file, limit)
 }
 
@@ -216,6 +229,8 @@ pub fn mask_bytes(data: &[u8], format: &str, options: &Options) -> Result<MaskRe
     if text.len() > MAX_OUTPUT {
         return Err(LARGE);
     }
+    // Extractors can decode control characters absent from the raw input.
+    check_controls(&text)?;
     Ok(MaskResult {
         text,
         format: output.into(),
