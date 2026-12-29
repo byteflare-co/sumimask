@@ -167,3 +167,17 @@ fn toml_dates_are_strings_and_non_finite_numbers_fail() -> Result<()> {
     assert_eq!(result.text, r#"{"day":"2020-01-02"}"#);
     Ok(())
 }
+
+#[test]
+fn masked_headers_do_not_gain_a_new_meaning_on_recheck() -> Result<()> {
+    let opts = Options {
+        fields: vec!["email".into()],
+        ..Options::default()
+    };
+    let result = mask_bytes(b"demo@example.org,email\npublic,hidden\n", "csv", &opts)?;
+    assert_eq!(result.text, "[EMAIL],email\npublic,[CUSTOM]\n");
+    let checked = mask_bytes(result.text.as_bytes(), "csv", &opts)?;
+    assert!(!checked.detected());
+    assert_eq!(checked.text, result.text);
+    Ok(())
+}

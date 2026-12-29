@@ -50,9 +50,13 @@ impl Masker {
             }
         }
 
+        let rules = RULES
+            .get_or_init(Rules::new)
+            .as_ref()
+            .map_err(Clone::clone)?;
         let fields = fields
             .iter()
-            .map(|field| canonical_field(field))
+            .map(|field| rules.field_key(field))
             .collect::<BTreeSet<_>>();
         if fields.contains("") {
             return Err(MaskError("invalid field name"));
@@ -75,10 +79,7 @@ impl Masker {
             counts: BTreeMap::new(),
             terms,
             fields,
-            rules: RULES
-                .get_or_init(Rules::new)
-                .as_ref()
-                .map_err(Clone::clone)?,
+            rules,
         })
     }
 
@@ -86,21 +87,10 @@ impl Masker {
         if key.is_empty() {
             return None;
         }
-        let normalized = canonical_field(key);
-        if self.fields.contains(&normalized) {
+        let key = self.rules.field_key(key);
+        if self.fields.contains(&key) {
             return Some(CUSTOM);
         }
-        // A key already replaced by our detector must not acquire a new
-        // meaning, but explicit field selections always take precedence.
-        if self
-            .rules
-            .protected
-            .find(key)
-            .is_some_and(|span| span.range() == (0..key.len()))
-        {
-            return None;
-        }
-        let key = normalized;
         Some(match key.as_str() {
             "ssn" | "socialsecuritynumber" => SSN,
             "macaddress" | "macアドレス" => MAC,
@@ -369,6 +359,20 @@ struct Rules {
 static RULES: OnceLock<Result<Rules>> = OnceLock::new();
 
 impl Rules {
+    fn field_key(&self, key: &str) -> String {
+        // A masked header only matches an explicitly selected, literal
+        // marker. Otherwise a second pass could treat "[EMAIL]" as "email".
+        if self
+            .protected
+            .find(key)
+            .is_some_and(|span| span.range() == (0..key.len()))
+        {
+            key.to_owned()
+        } else {
+            canonical_field(key)
+        }
+    }
+
     fn new() -> Result<Self> {
         let mut detectors = Vec::new();
         let mut rule = |kind, pattern, capture, valid| -> Result<()> {
