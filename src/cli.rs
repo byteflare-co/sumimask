@@ -14,7 +14,7 @@ use std::{
     name = "sumimask",
     version,
     about = "Mask common personal data locally. Review the result before sharing.",
-    after_help = "Text, CSV/TSV, JSON/JSONL, YAML/TOML, HTML/XML, EML, Office, OpenDocument, PDF and images.\nDefault: extract masked text. Use --redact -o new.png for images or -o new.pdf for PDFs. PDF and OCR require local tools.\nExit codes: 0 success, 1 matches in --check mode, 2 error."
+    after_help = "Text, CSV/TSV, JSON/JSONL, YAML/TOML, HTML/XML, EML, Office, OpenDocument, PDF and images.\nDefault: extract masked text. Use --redact -o new.png for images or -o new.pdf for PDFs. PDF and OCR require local tools.\nExit codes: 0 success, 1 matches or review cues in --check mode, 2 error."
 )]
 struct Args {
     /// File to read. Omit or use - for standard input.
@@ -34,7 +34,10 @@ struct Args {
     /// Also mask URLs, handles and broad numeric or reference patterns.
     #[arg(long)]
     strict: bool,
-    /// No body output. Exit 1 if anything matched, 0 if nothing matched.
+    /// Named policy: jp-appi includes strict rules, manual review cues and Japanese OCR.
+    #[arg(long)]
+    policy: Option<crate::Policy>,
+    /// No body output. Exit 1 for matches or review cues, 0 for neither.
     #[arg(long)]
     check: bool,
     /// Print counts, output format and warnings as JSON to stderr.
@@ -89,6 +92,14 @@ fn stdin_bytes() -> Result<Vec<u8>> {
     read_bounded(io::stdin().lock(), MAX_INPUT)
 }
 
+fn print_review(review: Option<&[&str]>) -> Result<()> {
+    if let Some(codes) = review.filter(|codes| !codes.is_empty()) {
+        writeln!(io::stderr().lock(), "sumimask: review {}", codes.join(", "))
+            .map_err(|_| WRITE)?;
+    }
+    Ok(())
+}
+
 fn execute(args: Args) -> Result<u8> {
     if let Some(output) = args.output.as_deref() {
         ensure_new(output)?;
@@ -112,6 +123,7 @@ fn execute(args: Args) -> Result<u8> {
     let opts = Options {
         terms,
         strict: args.strict,
+        policy: args.policy,
         fields: args.fields,
         ocr_all: args.ocr_all,
         lang: args.lang,
@@ -138,6 +150,7 @@ fn execute(args: Args) -> Result<u8> {
             )
             .map_err(|_| WRITE)?;
         } else {
+            print_review(report.review.as_deref())?;
             for warning in report.warnings {
                 writeln!(io::stderr().lock(), "sumimask: {warning}").map_err(|_| WRITE)?;
             }
@@ -213,9 +226,14 @@ fn execute(args: Args) -> Result<u8> {
         }
     }
     if args.report {
-        let report = serde_json::json!({"counts":result.counts,"format":result.format,"warnings":result.warnings});
+        let mut report = serde_json::json!({"counts":result.counts,"format":result.format,"warnings":result.warnings});
+        if let Some(policy) = result.policy {
+            report["policy"] = serde_json::json!(policy);
+            report["review"] = serde_json::json!(result.review);
+        }
         writeln!(io::stderr().lock(), "{report}").map_err(|_| WRITE)?;
     } else if !args.json {
+        print_review(result.review.as_deref())?;
         for warning in &result.warnings {
             writeln!(io::stderr().lock(), "sumimask: {warning}").map_err(|_| WRITE)?;
         }

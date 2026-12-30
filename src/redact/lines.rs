@@ -1,3 +1,4 @@
+use crate::appi::{self, Pending};
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -125,15 +126,20 @@ impl Projection {
 
 #[cfg(test)]
 pub(super) fn find_hits(lines: &[Line], masker: &Masker, whole_line: bool) -> Result<Vec<Hit>> {
-    find_page_hits(lines, masker, whole_line, false).map(|(hits, _)| hits)
+    find_page_hits(lines, masker, whole_line, None).map(|(hits, _)| hits)
 }
 
 pub(super) fn find_page_hits(
     lines: &[Line],
     masker: &Masker,
     whole_line: bool,
-    mut pending: bool,
-) -> Result<(Vec<Hit>, bool)> {
+    mut pending: Pending,
+) -> Result<(Vec<Hit>, Pending)> {
+    // A page may have only an OCR view or only a text layer. An empty
+    // view must not carry an already-consumed field into the next page.
+    if lines.is_empty() {
+        return Ok((Vec::new(), None));
+    }
     let mut hits = Vec::new();
     for line in lines {
         let mut spaced = Projection {
@@ -153,10 +159,20 @@ pub(super) fn find_page_hits(
         }
 
         let mut matches = Vec::new();
-        if pending && !line.is_empty() {
+        if pending == Some("CUSTOM") && !line.is_empty() && masker.custom_continuation(&spaced.text)
+        {
             matches.push((0..line.len(), "CUSTOM"));
         }
-        pending = masker.pending_field(&spaced.text);
+        if masker.has_policy() {
+            // Inspect the complete recognition line before splitting it into
+            // columns. Carry over the kind of a label on the previous page.
+            for (from, to, kind) in masker.spans_with_pending(&spaced.text, pending)? {
+                if matches!(kind, appi::IDENTIFIER | appi::SENSITIVE) {
+                    matches.push((spaced.word_range(from..to), kind));
+                }
+            }
+        }
+        pending = masker.ends_with_pending_field(&spaced.text, pending);
         // A literal term may cross a field boundary or include punctuation.
         if masker.has_terms() {
             let mut joined = Projection {
@@ -341,7 +357,10 @@ fn collect_segment(
     let start = bytes.start + raw.len() - raw.trim_start().len();
     let end = start + text.len();
     let words = spaced.word_range(start..end);
-    if let Some(kind @ ("NAME" | "ADDRESS" | "CUSTOM" | "ID")) = field {
+    if let Some(
+        kind @ ("NAME" | "ADDRESS" | "CUSTOM" | "ID" | appi::IDENTIFIER | appi::SENSITIVE),
+    ) = field
+    {
         matches.push((words, kind));
         return Ok(());
     }
@@ -647,13 +666,45 @@ mod tests {
     }
 
     #[test]
+    fn sensitive_suffix_consumed_as_a_value_does_not_cover_the_next_line_or_page() -> Result<()> {
+        let m = Masker::configured(&crate::Options {
+            policy: Some(crate::Policy::JpAppi),
+            ..Default::default()
+        })?;
+        let rows = [
+            line(&["病歴："]),
+            line(&["精神障害"]),
+            line(&["次回は来週"]),
+        ];
+        let (hits, left) = find_page_hits(&rows, &m, false, None)?;
+        assert_eq!(hits.len(), 1);
+        assert!(left.is_none());
+        let (_, pending) = find_page_hits(&rows[..1], &m, false, None)?;
+        assert_eq!(pending, Some(appi::SENSITIVE));
+        let (hits, pending) = find_page_hits(&rows[1..2], &m, false, pending)?;
+        assert_eq!(hits.len(), 1);
+        assert!(pending.is_none());
+        let (hits, _) = find_page_hits(&rows[2..], &m, false, pending)?;
+        assert!(hits.is_empty());
+        assert_eq!(m.ends_with_pending_field("病歴：\n精神障害", None), None);
+        let (hits, _) = find_page_hits(&[line(&["部屋番号：302"])], &m, false, Some("CUSTOM"))?;
+        assert!(hits.is_empty());
+        let (hits, _) = find_page_hits(&[line(&["ABC:123"])], &m, false, Some("CUSTOM"))?;
+        assert_eq!(hits.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn custom_field_at_page_boundary_protects_next_value() -> Result<()> {
         let m = Masker::new(&[], &["member_ref".into()])?;
-        let (_, pending) = find_page_hits(&[line(&["member_ref::"])], &m, false, false)?;
-        assert!(pending);
+        let (_, pending) = find_page_hits(&[line(&["member_ref::"])], &m, false, None)?;
+        assert_eq!(pending, Some("CUSTOM"));
+        let (_, empty_view) = find_page_hits(&[], &m, false, pending)?;
         let (found, remaining) = find_page_hits(&[line(&["AX7"])], &m, false, pending)?;
+        let (third, _) = find_page_hits(&[line(&["Public"])], &m, false, empty_view.or(remaining))?;
+        assert!(third.is_empty());
         assert_eq!(found.len(), 1);
-        assert!(!remaining);
+        assert!(remaining.is_none());
         Ok(())
     }
 

@@ -137,11 +137,22 @@ pub(crate) fn markup(input: &str, fmt: &str, m: &mut Masker) -> Result<String> {
         }
         if node.is_element() {
             elements.push(node.range());
+            m.observe(node.tag_name().name());
             if let Some(kind) = m.field_kind(node.tag_name().name()) {
                 if node
                     .descendants()
                     .any(|n| n.is_text() && n.text().is_some_and(|t| !t.trim().is_empty()))
                 {
+                    if m.has_policy() {
+                        for n in node.descendants() {
+                            if n.is_element() {
+                                m.observe_key(n.tag_name().name());
+                            }
+                            if n.is_text() {
+                                m.observe(n.text().unwrap_or_default());
+                            }
+                        }
+                    }
                     text.push_str(&m.replace(kind));
                 }
                 skip_until = node.range().end;

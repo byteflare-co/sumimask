@@ -144,3 +144,38 @@ def test_mismatched_table_and_document_destinations(tmp_path):
         output = tmp_path / f"output.{extension}"
         result = run("--format", "txt", "-o", output, data=b"=1+2")
         assert result.returncode == 2 and not output.exists() and not result.stdout
+
+
+def test_jp_appi_check_and_report_separate_review_from_replacements(tmp_path):
+    value = b"PrivateFixture"
+    for source, expected, counts, review in [
+        (b"fixture", 0, {}, []),
+        ("宿泊日 8月12日 302号室".encode(), 1, {}, ["LINKAGE"]),
+        ("病歴：".encode() + value, 1, {"JP_SENSITIVE": 1}, ["SPECIAL_CARE"]),
+        ("病歴：[JP_SENSITIVE]".encode(), 1, {}, ["SPECIAL_CARE"]),
+        ("旅券番号：".encode() + value, 1, {"JP_IDENTIFIER": 1}, []),
+    ]:
+        args = ("--policy", "jp-appi")
+        result = run(*args, "--report", "--check", data=source)
+        assert result.returncode == expected and not result.stdout
+        report = json.loads(result.stderr)
+        assert set(report) == {"format", "counts", "policy", "review", "warnings"}
+        assert report["counts"] == counts and report["review"] == review
+        assert report["policy"] == "jp-appi" and report["warnings"]
+        assert source not in result.stderr and value not in result.stderr
+        body = run(*args, "--json", data=source)
+        assert body.returncode == 0 and not body.stderr and value not in body.stdout
+        obj = json.loads(body.stdout)
+        assert isinstance(obj.pop("text"), str) and obj == report
+    legacy = run("--check", "--report", data="宿泊日".encode())
+    assert legacy.returncode == 0 and set(json.loads(legacy.stderr)) == {
+        "format",
+        "counts",
+        "warnings",
+    }
+    normal = run("--policy", "jp-appi", data="302号室".encode())
+    assert b"LINKAGE" in normal.stderr and "302号室" == normal.stdout.decode()
+    dst = tmp_path / "out.txt"
+    bad = run("--policy", "invalid-canary", "-o", dst, data=value)
+    assert bad.returncode == 2 and not dst.exists() and not bad.stdout
+    assert b"invalid-canary" not in bad.stderr and value not in bad.stderr

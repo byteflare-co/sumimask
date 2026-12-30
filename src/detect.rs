@@ -7,7 +7,10 @@ use aho_corasick::{AhoCorasick, MatchKind};
 use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::{MaskError, Result, MAX_OUTPUT, MAX_TEXT};
+use crate::{
+    appi::{self, Appi, Pending},
+    MaskError, Options, Result, MAX_OUTPUT, MAX_TEXT,
+};
 
 const MAX_DICTIONARY_ENTRIES: usize = 4096;
 const MAX_DICTIONARY_BYTES: usize = 256 * 1024;
@@ -40,9 +43,46 @@ pub(crate) struct Masker {
     max_field_len: usize,
     rules: &'static Rules,
     strict: bool,
+    appi: Option<Appi>,
 }
 
 impl Masker {
+    pub(crate) fn configured(options: &Options) -> Result<Self> {
+        let mut m = Self::new(&options.terms, &options.fields)?
+            .with_strict(options.strict || options.policy.is_some());
+        if options.policy.is_some() {
+            m.appi = Some(Appi::new()?);
+        }
+        Ok(m)
+    }
+
+    pub(crate) fn observe(&self, text: &str) {
+        if let Some(ref policy) = self.appi {
+            policy.observe(text);
+        }
+    }
+
+    pub(crate) fn observe_key(&self, key: &str) {
+        if let Some(policy) = &self.appi {
+            policy.observe(key);
+            policy.observe_field(&self.rules.field_key(key));
+        }
+    }
+
+    pub(crate) fn has_policy(&self) -> bool {
+        self.appi.is_some()
+    }
+
+    pub(crate) fn review(&self, warnings: &mut Vec<&'static str>) -> Option<Vec<&'static str>> {
+        let policy = self.appi.as_ref()?;
+        warnings.push(appi::WARNING);
+        let codes = policy.review();
+        if !codes.is_empty() {
+            warnings.push("Manual review required. Context may remain even if counts are empty.");
+        }
+        Some(codes)
+    }
+
     pub(crate) fn new(terms: &[String], fields: &[String]) -> Result<Self> {
         if terms.len().saturating_add(fields.len()) > MAX_DICTIONARY_ENTRIES {
             return Err(MaskError("too many dictionary entries"));
@@ -90,6 +130,7 @@ impl Masker {
             fields,
             rules,
             strict: false,
+            appi: None,
         })
     }
 
@@ -141,17 +182,20 @@ impl Masker {
             }
             segment = pos + ch.len_utf8();
         }
-        if line.len() <= 2048 && self.field_kind(line) == Some(CUSTOM) {
+        // An explicitly configured field can also have a policy category.
+        // Keep its syntax available even if only this matcher understands it.
+        let selected =
+            |label: &str| label.len() <= 2048 && self.fields.contains(&self.rules.field_key(label));
+        if selected(line) {
             return Some(line.len());
         }
         // An OCR engine can turn a gap between columns into a single space.
         let start = line.trim_start();
         let (label, rest) = start.split_once(char::is_whitespace)?;
-        (label.len() <= 2048 && self.field_kind(label) == Some(CUSTOM))
-            .then(|| line.len() - rest.trim_start().len())
+        selected(label).then(|| line.len() - rest.trim_start().len())
     }
 
-    pub(crate) fn pending_field(&self, line: &str) -> bool {
+    fn pending_field(&self, line: &str) -> bool {
         if self.fields.is_empty() {
             return false;
         }
@@ -167,13 +211,24 @@ impl Masker {
         self.ends_in_custom_label(key)
     }
 
-    pub(crate) fn ends_with_pending_field(&self, text: &str) -> bool {
-        !self.fields.is_empty()
-            && text
-                .trim_end()
-                .lines()
-                .next_back()
-                .is_some_and(|line| self.pending_field(line))
+    pub(crate) fn ends_with_pending_field(&self, text: &str, previous: Pending) -> Pending {
+        // Derive the next state from the same text and incoming field as
+        // the actual pass, including preceding lines within a page or block.
+        let line = text.trim_end().lines().next_back()?;
+        if let Some(policy) = &self.appi {
+            let pending = previous.filter(|kind| *kind != CUSTOM);
+            if let Some(kind) = policy.trailing_label(&fold_width(text), pending) {
+                return Some(kind);
+            }
+        }
+        self.pending_field(line).then_some(CUSTOM)
+    }
+
+    pub(crate) fn custom_continuation(&self, line: &str) -> bool {
+        !self
+            .appi
+            .as_ref()
+            .is_some_and(|policy| policy.known_heading(&fold_width(line)))
     }
 
     fn collect_fields(&self, text: &str, matches: &mut Vec<Span>, mut pending: bool) -> Result<()> {
@@ -205,7 +260,7 @@ impl Masker {
         for (end, sep) in boundaries {
             let line = text[offset..end].trim_end();
             if !line.is_empty() {
-                let value_start = if pending {
+                let value_start = if pending && self.custom_continuation(line) {
                     Some(line.len() - line.trim_start().len())
                 } else {
                     self.custom_value_start(line)
@@ -213,7 +268,10 @@ impl Masker {
                 pending = self.pending_field(line);
                 if let Some(start) = value_start.filter(|&s| s < line.len()) {
                     let value = &line[start..];
-                    if value != "[CUSTOM]" {
+                    if !(value == "[CUSTOM]"
+                        || self.appi.is_some()
+                            && matches!(value, "[JP_SENSITIVE]" | "[JP_IDENTIFIER]"))
+                    {
                         push_match(matches, offset, start, line.len(), CUSTOM, 0)?;
                     }
                 }
@@ -237,6 +295,12 @@ impl Masker {
             return None;
         }
         let key = self.rules.field_key(key);
+        if let Some(policy) = &self.appi {
+            policy.observe_field(&key);
+            if let Some(kind) = appi::field(&key) {
+                return Some(kind);
+            }
+        }
         if self.fields.contains(&key) {
             return Some(CUSTOM);
         }
@@ -372,13 +436,13 @@ impl Masker {
 
     /// Half-open UTF-8 ranges in the original input, before width normalization.
     pub(crate) fn spans(&self, text: &str) -> Result<Vec<(usize, usize, &'static str)>> {
-        self.spans_with_pending(text, false)
+        self.spans_with_pending(text, None)
     }
 
     pub(crate) fn spans_with_pending(
         &self,
         text: &str,
-        pending: bool,
+        pending: Pending,
     ) -> Result<Vec<(usize, usize, &'static str)>> {
         if text.len() > MAX_TEXT {
             return Err(MaskError("text exceeds byte limit"));
@@ -387,8 +451,15 @@ impl Masker {
         let mut matches = Vec::new();
         // A URL can start inside another identifier (including an email
         // address). Detect both on the original input before merging spans.
+        if let Some(policy) = &self.appi {
+            policy.scan(
+                &folded,
+                pending.filter(|k| *k != CUSTOM),
+                |start, end, kind| push_match(&mut matches, 0, start, end, kind, 0),
+            )?;
+        }
         if !self.fields.is_empty() {
-            self.collect_fields(&folded, &mut matches, pending)?;
+            self.collect_fields(&folded, &mut matches, pending == Some(CUSTOM))?;
         }
         self.collect_unprotected(&folded, 0, &mut matches)?;
         if self.strict {
@@ -441,7 +512,9 @@ impl Masker {
                 .filter(|previous| span.start < previous.end)
             {
                 previous.end = previous.end.max(span.end);
-                if span.priority < previous.priority {
+                if matches!(span.kind, appi::IDENTIFIER | appi::SENSITIVE)
+                    || span.priority < previous.priority
+                {
                     previous.kind = span.kind;
                     previous.priority = span.priority;
                 }
@@ -469,10 +542,10 @@ impl Masker {
     }
 
     pub(crate) fn mask(&mut self, text: &str) -> Result<String> {
-        self.mask_with_pending(text, false)
+        self.mask_with_pending(text, None)
     }
 
-    pub(crate) fn mask_with_pending(&mut self, text: &str, pending: bool) -> Result<String> {
+    pub(crate) fn mask_with_pending(&mut self, text: &str, pending: Pending) -> Result<String> {
         let ranges = self.spans_with_pending(text, pending)?;
         if ranges.is_empty() {
             return Ok(text.to_owned());
@@ -535,7 +608,9 @@ impl Masker {
         matches: &mut Vec<Span>,
     ) -> Result<()> {
         let mut start = 0;
-        let protected = if self.strict {
+        let protected = if self.appi.is_some() {
+            &self.rules.appi_protected
+        } else if self.strict {
             &self.rules.strict_protected
         } else {
             &self.rules.protected
@@ -745,6 +820,7 @@ struct Rule {
 struct Rules {
     protected: Regex,
     strict_protected: Regex,
+    appi_protected: Regex,
     name_label: Regex,
     name_value: Regex,
     name_reading: Regex,
@@ -963,6 +1039,9 @@ impl Rules {
             name_value: compile(
                 r"^(?:[\p{Han}\p{Hiragana}\p{Katakana}々ーｰﾞﾟ]+(?:[ \t・]+[\p{Han}\p{Hiragana}\p{Katakana}々ーｰﾞﾟ]+){0,3}|(?:\p{Latin}\.|\p{Latin}[\p{Latin}\p{M}'’-]*)(?:(?:,[ \t]*|[ \t]+)(?:\p{Latin}\.|\p{Latin}[\p{Latin}\p{M}'’-]*))*)",
             )?,
+            appi_protected: compile(&format!(
+                r"{BASE_MARKERS}|\[(?:URL|NUMBER|HANDLE|JP_IDENTIFIER|JP_SENSITIVE)\]"
+            ))?,
             strict_protected: compile(&format!(r"{BASE_MARKERS}|\[(?:URL|NUMBER|HANDLE)\]"))?,
             detectors,
             strict,

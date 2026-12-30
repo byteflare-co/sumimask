@@ -40,6 +40,10 @@ pub struct RedactionReport {
     pub format: &'static str,
     pub counts: BTreeMap<String, usize>,
     pub warnings: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<crate::Policy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<Vec<&'static str>>,
 }
 
 /// Redact a file, creating a new PNG (images) or a raster-only PDF. Never overwrites.
@@ -99,7 +103,8 @@ pub fn redact_bytes(
     if data.is_empty() || format.len() > 16 {
         return Err(UNSUPPORTED);
     }
-    if !visual::valid_language(&options.lang) {
+    let lang = options.ocr_languages();
+    if !visual::valid_language(&lang) {
         return Err(MaskError("invalid OCR language"));
     }
     let fmt = format.trim_start_matches('.').to_ascii_lowercase();
@@ -108,13 +113,15 @@ pub fn redact_bytes(
         format: if is_pdf { "pdf" } else { "png" },
         counts: BTreeMap::new(),
         warnings: vec![REVIEW],
+        policy: options.policy,
+        review: None,
     };
     let deadline = Instant::now() + visual::DOCUMENT_TIMEOUT;
-    let masker = Masker::new(&options.terms, &options.fields)?.with_strict(options.strict);
+    let masker = Masker::configured(options)?;
     let mut context = Context {
-        pending: false,
+        pending: None,
         masker,
-        lang: &options.lang,
+        lang: &lang,
         whole_line,
         deadline,
     };
@@ -130,7 +137,7 @@ pub fn redact_bytes(
             deadline,
         )?;
         let pages = visual::pdf_page_count(&info)?;
-        visual::check_languages(&options.lang, deadline)?;
+        visual::check_languages(&lang, deadline)?;
         let mut pdf = pdf::Pdf::new();
         let layout = visual::cropped_layout(data, deadline)?;
         let doc = visual::parse_layout(&layout)?;
@@ -150,7 +157,7 @@ pub fn redact_bytes(
         pdf.finish()?
     } else {
         let original = visual::load_image(data, visual::raster_format(&fmt)?)?;
-        visual::check_languages(&options.lang, deadline)?;
+        visual::check_languages(&lang, deadline)?;
         // Do not leave original colors under a transparent mask.
         let mut image = if original.color().has_alpha() {
             let rgba = original.into_rgba8();
@@ -182,11 +189,12 @@ pub fn redact_bytes(
     if report.counts.is_empty() {
         report.warnings.push(NO_MATCH);
     }
+    report.review = context.masker.review(&mut report.warnings);
     Ok((output, report))
 }
 
 struct Context<'a> {
-    pending: bool,
+    pending: crate::appi::Pending,
     masker: Masker,
     lang: &'a str,
     whole_line: bool,
@@ -217,8 +225,7 @@ impl Context<'_> {
             lines::find_page_hits(native, &self.masker, self.whole_line, self.pending)?;
         let (ocr, ocr_pending) =
             lines::find_page_hits(&recognized, &self.masker, self.whole_line, self.pending)?;
-        self.pending =
-            (!native.is_empty() && native_pending) || (!recognized.is_empty() && ocr_pending);
+        self.pending = native_pending.or(ocr_pending);
         if exact.len() + ocr.len() > MAX_REGIONS {
             return Err(crate::LARGE);
         }

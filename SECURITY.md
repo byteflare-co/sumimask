@@ -1,6 +1,6 @@
 # Security and privacy
 
-Sumimask finds patterns and explicit labels. It does not guarantee de-identification, determine compliance, or prevent re-identification. Treat every input and output as sensitive until reviewed. Keep dictionaries, paths and reports private. Counts can reveal what a file contains.
+Sumimask finds patterns and explicit labels. It does not guarantee de-identification, determine compliance, or prevent re-identification. Treat every input and output as sensitive until reviewed. Keep dictionaries, paths and reports private. Counts and review codes can reveal sensitive categories even without values. A policy review may still be needed when no replacements were made.
 
 - Use private directories, trusted local executables and trusted language data. Pass content over stdin or by file. Avoid command-line literals and shell history. Use `-o` to prevent accidental truncation.
 - Use `--check --report` when only counts are needed. Standard masking and `--json` both return content. Errors do not include input text or paths from the engine.

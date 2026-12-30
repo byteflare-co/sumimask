@@ -204,3 +204,32 @@ def test_html_and_email_inline_values_and_nonbreaking_spaces():
         out = mask_bytes(raw, fmt)
         assert out.counts == {"EMAIL": 1, "PHONE": 2, "NAME": 1, "DOB": 1}
         assert all(x not in out.text for x in ["demo", "090", "見本", "太郎", "1990"])
+
+
+def test_appi_office_preserves_context_and_unrelated_fields():
+    doc = Document()
+    doc.add_paragraph("病歴：")
+    doc.add_paragraph("Alpha\nStatus: OK")
+    doc.add_paragraph("旅券番号：")
+    doc.add_paragraph("A17")
+    result = mask_bytes(serialized(doc), "docx", policy="jp-appi")
+    assert (
+        result.text == "病歴：\n[JP_SENSITIVE]\nStatus: OK\n旅券番号：\n[JP_IDENTIFIER]"
+    )
+    assert result.review == ["SPECIAL_CARE"]
+    book = Workbook()
+    book.active.append(["旅券番号", "病歴", "部屋番号"])
+    book.active.append(["A17", "顔認証", "302"])
+    out = mask_bytes(serialized(book), "xlsx", policy="jp-appi")
+    assert "A17" not in out.text and "顔認証" not in out.text and "302" in out.text
+    assert out.counts == {"JP_IDENTIFIER": 1, "JP_SENSITIVE": 1}
+    assert out.review == ["BIOMETRIC", "LINKAGE", "SPECIAL_CARE"]
+
+
+def test_appi_split_paragraph_value_with_sensitive_suffix_stops_at_next_line():
+    doc = Document()
+    for row in ["病歴：", "精神障害", "次回は来週"]:
+        doc.add_paragraph(row)
+    out = mask_bytes(serialized(doc), "docx", policy="jp-appi")
+    assert out.text == "病歴：\n[JP_SENSITIVE]\n次回は来週"
+    assert out.counts == {"JP_SENSITIVE": 1}

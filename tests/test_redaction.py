@@ -566,3 +566,64 @@ def test_repeated_custom_field_across_pdf_pages(tmp_path):
         probe = run_cli(*mode, "--check", "--report", "--field", "member_ref", source)
         assert probe.returncode == 1 and not probe.stdout
         assert json.loads(probe.stderr)["counts"]["CUSTOM"] >= 2
+
+
+def test_image_only_pdf_consumes_field_once_across_three_pages(tmp_path):
+    source, output = tmp_path / "scanned.pdf", tmp_path / "masked.pdf"
+    doc = canvas.Canvas(str(source), pagesize=(600, 200))
+    for value in ("Member:", "Example", "Public"):
+        im = Image.new("RGB", (1200, 400), WHITE)
+        ImageDraw.Draw(im).text(
+            (100, 95), value, fill=INK, font=ImageFont.load_default(size=100)
+        )
+        doc.drawImage(ImageReader(im), 0, 0, width=600, height=200)
+        doc.showPage()
+    doc.save()
+    report(redact(source, output, "--field", "Member"), "pdf", {"CUSTOM": 1})
+    assert_solid(render_page(output, 2), (65, 71, 149, 89))
+    assert render_page(output, 3).crop((65, 71, 149, 89)).getextrema()[2][0] > 30
+
+
+def test_jp_appi_redacted_pdf_and_check_share_context_across_pages(tmp_path):
+    src = tmp_path / "form.pdf"
+    dst = tmp_path / "result.pdf"
+    doc = canvas.Canvas(str(src), pagesize=(640, 270))
+    for row in ("Passport number:", "Alpha", "Diagnosis: Beta", "Room number: 12"):
+        doc.setFont("Helvetica", 30)
+        doc.drawString(42, 148, row)
+        doc.showPage()
+    doc.save()
+    args = ("--policy", "jp-appi")
+    result = run_cli(*args, "--json", src)
+    assert result.returncode == 0
+    data = json.loads(result.stdout)
+    assert data["review"] == ["LINKAGE", "SPECIAL_CARE"]
+    assert "Alpha" not in data["text"] and "Beta" not in data["text"]
+    assert "[JP_IDENTIFIER]" in data["text"] and "[JP_SENSITIVE]" in data["text"]
+    redaction = redact(src, dst, *args)
+    assert redaction.returncode == 0 and not redaction.stdout
+    report = json.loads(redaction.stderr)
+    assert b"Alpha" not in redaction.stderr and b"Beta" not in redaction.stderr
+    assert report["policy"] == "jp-appi" and report["review"] == data["review"]
+    assert report["counts"]["JP_IDENTIFIER"] and report["counts"]["JP_SENSITIVE"]
+    assert_solid(render_page(dst, 2), (45, 106, 101, 115))
+    assert_solid(render_page(dst, 3), (205, 106, 240, 115))
+    assert render_page(dst, 4).getpixel((130, 115)) == WHITE
+    pages = PdfReader(dst).pages
+    assert len(pages) == 4 and all(not p.extract_text() for p in pages)
+
+
+def test_jp_appi_png_whole_line_and_missing_language(tmp_path):
+    src, dst = tmp_path / "note.png", tmp_path / "result.png"
+    sample(text="Diagnosis: Alpha").save(src)
+    args = ("--policy", "jp-appi")
+    result = redact(src, dst, *args, "--whole-line")
+    assert result.returncode == 0 and b"Alpha" not in result.stderr
+    report = json.loads(result.stderr)
+    assert report["review"] == ["SPECIAL_CARE"]
+    assert report["counts"].get("JP_SENSITIVE")
+    with Image.open(dst) as image:
+        assert_solid(image, (100, 90, 680, 100))
+    missing = tmp_path / "missing.png"
+    assert_failure(redact(src, missing, *args, "--lang", "absentFixtureLanguage"))
+    assert not missing.exists()

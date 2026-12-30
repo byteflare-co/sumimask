@@ -86,7 +86,7 @@ fn extract_pdf(
     let layout = cropped_layout(data, deadline)?;
     let native = pdf_text_pages(&layout, pages)?;
     let mut result = String::new();
-    let mut pending = false;
+    let mut pending = None;
     for (index, page) in native.iter().enumerate() {
         let recognized = if page.is_empty() || ocr_all {
             ocr_pdf_page(data, index + 1, lang, deadline)?
@@ -95,8 +95,9 @@ fn extract_pdf(
         };
         let masked = merge_views(page, &recognized, masker, pending)?;
         // Capture a trailing label before replacing any other field in that row.
-        pending =
-            masker.ends_with_pending_field(page) || masker.ends_with_pending_field(&recognized);
+        pending = masker
+            .ends_with_pending_field(page, pending)
+            .or_else(|| masker.ends_with_pending_field(&recognized, pending));
         append_page(&mut result, &masked)?;
     }
     // Preserve context for a field label at the bottom of a page.
@@ -105,7 +106,12 @@ fn extract_pdf(
 
 // Match each view in its original order before deduplicating lines. A label
 // missing from one view must still protect a value visible in both views.
-fn merge_views(native: &str, ocr: &str, masker: &mut Masker, pending: bool) -> Result<String> {
+fn merge_views(
+    native: &str,
+    ocr: &str,
+    masker: &mut Masker,
+    pending: crate::appi::Pending,
+) -> Result<String> {
     use std::collections::{BTreeMap, VecDeque};
     if native.is_empty() {
         return masker.mask_with_pending(ocr, pending);
@@ -116,12 +122,26 @@ fn merge_views(native: &str, ocr: &str, masker: &mut Masker, pending: bool) -> R
     let mut seen = BTreeMap::<&str, VecDeque<usize>>::new();
     let mut text = String::new();
     let mut merged = Vec::new();
-    let mut values = std::collections::BTreeSet::new();
+    let mut values = BTreeMap::new();
     for (source, original) in [(native, true), (ocr, false)] {
         let spans = masker.spans_with_pending(source, pending)?;
         for &(start, end, kind) in &spans {
-            if matches!(kind, "CUSTOM" | "NAME" | "ID" | "ADDRESS" | "DOB") {
-                values.insert(source[start..end].trim());
+            if matches!(
+                kind,
+                "CUSTOM"
+                    | "NAME"
+                    | "ID"
+                    | "ADDRESS"
+                    | "DOB"
+                    | crate::appi::SENSITIVE
+                    | crate::appi::IDENTIFIER
+            ) {
+                let term = source[start..end].trim();
+                if matches!(kind, crate::appi::SENSITIVE | crate::appi::IDENTIFIER) {
+                    values.insert(term, kind);
+                } else {
+                    values.entry(term).or_insert("CUSTOM");
+                }
             }
         }
         let mut pos = 0;
@@ -170,7 +190,7 @@ fn merge_views(native: &str, ocr: &str, masker: &mut Masker, pending: bool) -> R
     // representation, e.g. an OCR line that lost its heading.
     values.remove("");
     if !values.is_empty() {
-        let terms = aho_corasick::AhoCorasick::new(values).map_err(|_| TOOL_LIMIT)?;
+        let terms = aho_corasick::AhoCorasick::new(values.keys()).map_err(|_| TOOL_LIMIT)?;
         for found in terms.find_overlapping_iter(&text) {
             // Match an independent value, not the suffix of another product
             // code or a single digit inside a date.
@@ -184,7 +204,7 @@ fn merge_views(native: &str, ocr: &str, masker: &mut Masker, pending: bool) -> R
             if merged.len() >= 400_000 {
                 return Err(TOOL_LIMIT);
             }
-            merged.push((found.start(), found.end(), "CUSTOM"));
+            merged.push((found.start(), found.end(), values[value]));
         }
     }
     masker.mask_ranges(&text, merged)
@@ -708,7 +728,7 @@ mod tests {
             ("member_ref:\nFooter", "member_ref:\nAX7"),
         ] {
             let mut m = Masker::new(&[], &["member_ref".into()])?;
-            let output = merge_views(native, ocr, &mut m, false)?;
+            let output = merge_views(native, ocr, &mut m, None)?;
             assert!(!output.contains("AX7") && output.contains("[CUSTOM]"));
         }
         Ok(())
@@ -717,15 +737,15 @@ mod tests {
     #[test]
     fn page_continuations_cover_both_views_and_respect_token_edges() -> Result<()> {
         let mut m = Masker::new(&[], &["member_ref".into()])?;
-        let pending = m.ends_with_pending_field("member_ref=AX7 member_ref=\n");
-        assert!(pending);
+        let pending = m.ends_with_pending_field("member_ref=AX7 member_ref=\n", None);
+        assert_eq!(pending, Some("CUSTOM"));
         assert_eq!(
             merge_views("BZ9", "BZ9/", &mut m, pending)?,
             "[CUSTOM]\n[CUSTOM]"
         );
         for (value, public) in [("AX7", "Product: TAX7"), ("1", "2026-01-11")] {
             let view = format!("member_ref: {value}\n{public}");
-            let result = merge_views(&view, value, &mut m, false)?;
+            let result = merge_views(&view, value, &mut m, None)?;
             assert_eq!(result, format!("member_ref: [CUSTOM]\n{public}\n[CUSTOM]"));
         }
         Ok(())

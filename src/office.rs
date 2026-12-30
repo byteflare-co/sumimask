@@ -351,7 +351,7 @@ impl Body {
             return Err(EMPTY);
         }
         let mut out = String::new();
-        let mut pending = false;
+        let mut pending = None;
         for block in self.blocks {
             if !out.is_empty() {
                 append(&mut out, "\n", MAX_OUTPUT)?;
@@ -359,11 +359,11 @@ impl Body {
             match block {
                 Block::Text(text) => {
                     let masked = masker.mask_with_pending(&text, pending)?;
-                    pending = masker.ends_with_pending_field(&text);
+                    pending = masker.ends_with_pending_field(&text, pending);
                     append(&mut out, &masked, MAX_OUTPUT)?;
                 }
                 Block::Table(rows) => {
-                    pending = false;
+                    pending = None;
                     mask_rows(&rows, masker, &mut out)?;
                 }
             }
