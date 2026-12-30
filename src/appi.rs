@@ -330,6 +330,10 @@ pub(crate) struct Rules {
     leading_field: Regex,
 }
 
+fn after_label(tail: &str) -> &str {
+    tail.strip_prefix([']', '】', ')']).unwrap_or(tail)
+}
+
 fn label_pattern(s: &str) -> String {
     s.chars()
         .map(|c| regex::escape(&c.to_string()))
@@ -439,6 +443,24 @@ impl Appi {
         }
     }
 
+    pub(crate) fn begins_field(&self, line: &str) -> bool {
+        if self.rules.leading_field.is_match(line) {
+            return true;
+        }
+        // A multiword heading ("Passport No.:") can immediately follow
+        // an empty field. Recognize its punctuation just as in scan().
+        let line = line
+            .trim_start()
+            .trim_start_matches(['[', '【', '('])
+            .trim_start();
+        self.rules.labels.find(line).is_some_and(|label| {
+            label.start() == 0
+                && after_label(&line[label.end()..])
+                    .trim_start()
+                    .starts_with([':', '='])
+        })
+    }
+
     pub(crate) fn trailing_label(&self, text: &str, pending: Pending) -> Pending {
         // Reuse the same field boundaries as detection. The no-op callback
         // cannot return an error or affect the replacement counts.
@@ -468,7 +490,7 @@ impl Appi {
             if !line.is_empty() {
                 let mut active = pending
                     .take()
-                    .filter(|_| !self.rules.leading_field.is_match(line))
+                    .filter(|_| !self.begins_field(line))
                     .map(|kind| (0, kind));
                 // Walk column boundaries once. A heading in a new column
                 // starts a field even if OCR dropped the colon.
@@ -482,9 +504,7 @@ impl Appi {
                     {
                         continue;
                     }
-                    let tail = &line[label.end()..];
-                    // Bracketed form headings and "Passport No.: A17".
-                    let tail = tail.strip_prefix([']', '】', ')']).unwrap_or(tail);
+                    let tail = after_label(&line[label.end()..]);
                     let japanese_value = !label.as_str().is_ascii() && tail.starts_with('は');
                     if !japanese_value
                         && !tail.is_empty()

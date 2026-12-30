@@ -256,3 +256,34 @@ fn normalized_cues_are_included_inside_a_removed_field() -> Result<()> {
     assert_eq!(mask(text, "txt")?.text, text);
     Ok(())
 }
+
+#[test]
+fn an_empty_field_does_not_consume_a_following_multiword_heading() -> Result<()> {
+    for fields in [vec![], vec!["旅券番号".into()]] {
+        let mut opts = policy();
+        opts.fields = fields;
+        for next in [
+            "Passport No.:",
+            "Passport number:",
+            "【旅券番号】：",
+            "旅 券 番 号 ：",
+        ] {
+            let input = format!("旅券番号：\n{next}\nA17\n部屋番号：302");
+            let r = mask_bytes(input.as_bytes(), "txt", &opts)?;
+            assert_eq!(
+                r.text,
+                format!("旅券番号：\n{next}\n[JP_IDENTIFIER]\n部屋番号：302")
+            );
+            assert_eq!(r.counts.get("JP_IDENTIFIER"), Some(&1));
+            assert!(mask_bytes(r.text.as_bytes(), "txt", &opts)?
+                .counts
+                .is_empty());
+        }
+        let no_value = "旅券番号：\n部屋番号：302";
+        assert_eq!(
+            mask_bytes(no_value.as_bytes(), "txt", &opts)?.text,
+            no_value
+        );
+    }
+    Ok(())
+}
