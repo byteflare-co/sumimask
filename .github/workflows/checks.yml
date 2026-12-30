@@ -78,6 +78,14 @@ jobs:
           target/debug/sumimask --field ref --report -o "$RUNNER_TEMP/out.csv" -- "$RUNNER_TEMP/contacts.csv"
           target/debug/sumimask --field ref --check --report -- "$RUNNER_TEMP/out.csv"
           grep -Fxq '[NAME],[EMAIL],[CUSTOM]' "$RUNNER_TEMP/out.csv"
+          printf '旅券番号：A17\n病歴：架空例\n部屋番号：302\n' > "$RUNNER_TEMP/booking.txt"
+          target/debug/sumimask --policy jp-appi --report -o "$RUNNER_TEMP/share.txt" -- "$RUNNER_TEMP/booking.txt"
+          grep -Fxq '病歴：[JP_SENSITIVE]' "$RUNNER_TEMP/share.txt"
+          grep -Fxq '旅券番号：[JP_IDENTIFIER]' "$RUNNER_TEMP/share.txt"
+          status=0
+          target/debug/sumimask --policy jp-appi --check --report -- "$RUNNER_TEMP/share.txt" 2> "$RUNNER_TEMP/report.json" || status=$?
+          test "$status" = 1
+          jq -e '.counts == {} and .review == ["LINKAGE", "SPECIAL_CARE"]' "$RUNNER_TEMP/report.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: node

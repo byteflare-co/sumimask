@@ -1,6 +1,6 @@
 {
   "name": "@byteflare-co/sumimask",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Local PII masking through the Sumimask Rust CLI",
   "license": "MIT",
   "repository": {

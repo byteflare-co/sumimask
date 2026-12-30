@@ -7,7 +7,10 @@ use aho_corasick::{AhoCorasick, MatchKind};
 use regex::Regex;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::{MaskError, Result, MAX_OUTPUT, MAX_TEXT};
+use crate::{
+    appi::{self, Appi, Pending},
+    MaskError, Options, Result, MAX_OUTPUT, MAX_TEXT,
+};
 
 const MAX_DICTIONARY_ENTRIES: usize = 4096;
 const MAX_DICTIONARY_BYTES: usize = 256 * 1024;
@@ -40,9 +43,42 @@ pub(crate) struct Masker {
     max_field_len: usize,
     rules: &'static Rules,
     strict: bool,
+    appi: Option<Appi>,
 }
 
 impl Masker {
+    pub(crate) fn configured(options: &Options) -> Result<Self> {
+        let mut m = Self::new(&options.terms, &options.fields)?
+            .with_strict(options.strict || options.policy.is_some());
+        if options.policy.is_some() {
+            // A repeated --field must not toggle the replacement back and
+            // forth between a policy marker and [CUSTOM] on strict rescans.
+            m.fields.retain(|key| appi::field(key).is_none());
+            m.appi = Some(Appi::new()?);
+        }
+        Ok(m)
+    }
+
+    pub(crate) fn observe(&self, text: &str) {
+        if let Some(ref policy) = self.appi {
+            policy.observe(text);
+        }
+    }
+
+    pub(crate) fn has_policy(&self) -> bool {
+        self.appi.is_some()
+    }
+
+    pub(crate) fn review(&self, warnings: &mut Vec<&'static str>) -> Option<Vec<&'static str>> {
+        let policy = self.appi.as_ref()?;
+        warnings.push(appi::WARNING);
+        let codes = policy.review();
+        if !codes.is_empty() {
+            warnings.push("Manual review required. Context may remain even if counts are empty.");
+        }
+        Some(codes)
+    }
+
     pub(crate) fn new(terms: &[String], fields: &[String]) -> Result<Self> {
         if terms.len().saturating_add(fields.len()) > MAX_DICTIONARY_ENTRIES {
             return Err(MaskError("too many dictionary entries"));
@@ -90,6 +126,7 @@ impl Masker {
             fields,
             rules,
             strict: false,
+            appi: None,
         })
     }
 
@@ -151,7 +188,7 @@ impl Masker {
             .then(|| line.len() - rest.trim_start().len())
     }
 
-    pub(crate) fn pending_field(&self, line: &str) -> bool {
+    fn pending_field(&self, line: &str) -> bool {
         if self.fields.is_empty() {
             return false;
         }
@@ -167,13 +204,14 @@ impl Masker {
         self.ends_in_custom_label(key)
     }
 
-    pub(crate) fn ends_with_pending_field(&self, text: &str) -> bool {
-        !self.fields.is_empty()
-            && text
-                .trim_end()
-                .lines()
-                .next_back()
-                .is_some_and(|line| self.pending_field(line))
+    pub(crate) fn ends_with_pending_field(&self, text: &str) -> Pending {
+        let line = text.trim_end().lines().next_back()?;
+        if let Some(policy) = &self.appi {
+            if let Some(kind) = policy.trailing_label(&fold_width(line)) {
+                return Some(kind);
+            }
+        }
+        self.pending_field(line).then_some(CUSTOM)
     }
 
     fn collect_fields(&self, text: &str, matches: &mut Vec<Span>, mut pending: bool) -> Result<()> {
@@ -237,6 +275,11 @@ impl Masker {
             return None;
         }
         let key = self.rules.field_key(key);
+        if self.appi.is_some() {
+            if let Some(kind) = appi::field(&key) {
+                return Some(kind);
+            }
+        }
         if self.fields.contains(&key) {
             return Some(CUSTOM);
         }
@@ -372,13 +415,13 @@ impl Masker {
 
     /// Half-open UTF-8 ranges in the original input, before width normalization.
     pub(crate) fn spans(&self, text: &str) -> Result<Vec<(usize, usize, &'static str)>> {
-        self.spans_with_pending(text, false)
+        self.spans_with_pending(text, None)
     }
 
     pub(crate) fn spans_with_pending(
         &self,
         text: &str,
-        pending: bool,
+        pending: Pending,
     ) -> Result<Vec<(usize, usize, &'static str)>> {
         if text.len() > MAX_TEXT {
             return Err(MaskError("text exceeds byte limit"));
@@ -387,8 +430,15 @@ impl Masker {
         let mut matches = Vec::new();
         // A URL can start inside another identifier (including an email
         // address). Detect both on the original input before merging spans.
+        if let Some(policy) = &self.appi {
+            policy.scan(
+                &folded,
+                pending.filter(|k| *k != CUSTOM),
+                |start, end, kind| push_match(&mut matches, 0, start, end, kind, 0),
+            )?;
+        }
         if !self.fields.is_empty() {
-            self.collect_fields(&folded, &mut matches, pending)?;
+            self.collect_fields(&folded, &mut matches, pending == Some(CUSTOM))?;
         }
         self.collect_unprotected(&folded, 0, &mut matches)?;
         if self.strict {
@@ -469,10 +519,10 @@ impl Masker {
     }
 
     pub(crate) fn mask(&mut self, text: &str) -> Result<String> {
-        self.mask_with_pending(text, false)
+        self.mask_with_pending(text, None)
     }
 
-    pub(crate) fn mask_with_pending(&mut self, text: &str, pending: bool) -> Result<String> {
+    pub(crate) fn mask_with_pending(&mut self, text: &str, pending: Pending) -> Result<String> {
         let ranges = self.spans_with_pending(text, pending)?;
         if ranges.is_empty() {
             return Ok(text.to_owned());
@@ -535,7 +585,9 @@ impl Masker {
         matches: &mut Vec<Span>,
     ) -> Result<()> {
         let mut start = 0;
-        let protected = if self.strict {
+        let protected = if self.appi.is_some() {
+            &self.rules.appi_protected
+        } else if self.strict {
             &self.rules.strict_protected
         } else {
             &self.rules.protected
@@ -745,6 +797,7 @@ struct Rule {
 struct Rules {
     protected: Regex,
     strict_protected: Regex,
+    appi_protected: Regex,
     name_label: Regex,
     name_value: Regex,
     name_reading: Regex,
@@ -963,6 +1016,9 @@ impl Rules {
             name_value: compile(
                 r"^(?:[\p{Han}\p{Hiragana}\p{Katakana}々ーｰﾞﾟ]+(?:[ \t・]+[\p{Han}\p{Hiragana}\p{Katakana}々ーｰﾞﾟ]+){0,3}|(?:\p{Latin}\.|\p{Latin}[\p{Latin}\p{M}'’-]*)(?:(?:,[ \t]*|[ \t]+)(?:\p{Latin}\.|\p{Latin}[\p{Latin}\p{M}'’-]*))*)",
             )?,
+            appi_protected: compile(&format!(
+                r"{BASE_MARKERS}|\[(?:URL|NUMBER|HANDLE|JP_IDENTIFIER|JP_SENSITIVE)\]"
+            ))?,
             strict_protected: compile(&format!(r"{BASE_MARKERS}|\[(?:URL|NUMBER|HANDLE)\]"))?,
             detectors,
             strict,

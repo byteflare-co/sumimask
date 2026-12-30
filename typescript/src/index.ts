@@ -8,12 +8,17 @@ const MAX_OUTPUT = 16 * 1024 * 1024;
 // A single input byte can expand into a six-byte JSON escape (e.g. \u0000).
 const MAX_JSON = 6 * MAX_OUTPUT + 1024 * 1024;
 
+export type Policy = "jp-appi";
+const REVIEW_CODES = ["BIOMETRIC", "LINKAGE", "SPECIAL_CARE"] as const;
+export type ReviewCode = (typeof REVIEW_CODES)[number];
+
 interface CommonOptions {
   binary?: string;
   termsFile?: string;
   fields?: readonly string[];
   strict?: boolean;
   lang?: string;
+  policy?: Policy;
 }
 
 export interface MaskOptions extends CommonOptions {
@@ -25,13 +30,18 @@ export interface RedactOptions extends CommonOptions {
   wholeLine?: boolean;
 }
 
-export interface RedactionReport {
+interface PolicyReport {
+  policy?: Policy;
+  review?: ReviewCode[];
+}
+
+export interface RedactionReport extends PolicyReport {
   format: "png" | "pdf";
   counts: Record<string, number>;
   warnings: string[];
 }
 
-export interface MaskResult {
+export interface MaskResult extends PolicyReport {
   text: string;
   format: string;
   counts: Record<string, number>;
@@ -79,9 +89,10 @@ export async function redactFile(
     throw new TypeError("Redaction input must be a PNG, JPEG, WebP, TIFF, BMP, or PDF file.");
   }
 
-  const args = ["--redact", "--report", ...commonArgs(options)];
+  const { args: flags, policy } = commonArgs(options);
+  const args = ["--redact", "--report", ...flags];
   if (Object.keys(options).some((key) =>
-    !["binary", "termsFile", "fields", "lang", "wholeLine", "strict"].includes(key)
+    !["binary", "termsFile", "fields", "lang", "wholeLine", "strict", "policy"].includes(key)
   )) {
     throw new TypeError("Unsupported redaction option.");
   }
@@ -103,9 +114,9 @@ export async function redactFile(
 
   // The CLI also refuses to overwrite a destination created after the check.
   return runCli(args, binary, (bytes) => {
-    const report = parseReport(bytes);
+    const { text: _, ...report } = parseReport(bytes, policy);
     if (report.format !== format) throw new Error();
-    return { format, counts: report.counts, warnings: report.warnings };
+    return { ...report, format };
   }, undefined, "stderr");
 }
 
@@ -120,9 +131,10 @@ function run(
   options: MaskOptions = {},
   input?: Uint8Array | string,
 ): Promise<MaskResult> {
-  const args = ["--json", ...commonArgs(options)];
+  const { args: flags, policy } = commonArgs(options);
+  const args = ["--json", ...flags];
   if (Object.keys(options).some((key) =>
-    !["binary", "termsFile", "fields", "lang", "ocrAll", "encoding", "strict"].includes(key)
+    !["binary", "termsFile", "fields", "lang", "ocrAll", "encoding", "strict", "policy"].includes(key)
   )) {
     throw new TypeError("Unsupported masking option.");
   }
@@ -137,10 +149,16 @@ function run(
     args.push("--encoding=" + options.encoding);
   }
   args.push(...inputArgs);
-  return runCli(args, options.binary, parseResult, input);
+  return runCli(args, options.binary, (bytes) => {
+    const { text, ...report } = parseReport(bytes, policy);
+    if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_OUTPUT) {
+      throw new Error();
+    }
+    return { text, ...report };
+  }, input);
 }
 
-function commonArgs(options: CommonOptions): string[] {
+function commonArgs(options: CommonOptions): { args: string[]; policy: Policy | undefined } {
   if (typeof options !== "object" || options === null || Array.isArray(options)) {
     throw new TypeError("Masking options must be an object.");
   }
@@ -155,15 +173,20 @@ function commonArgs(options: CommonOptions): string[] {
   if (options.strict !== undefined && typeof options.strict !== "boolean") {
     throw new TypeError("The strict option must be a boolean.");
   }
+  const policy = options.policy;
+  if (policy !== undefined && policy !== "jp-appi") {
+    throw new TypeError('The policy option must be "jp-appi".');
+  }
   const args: string[] = options.strict ? ["--strict"] : [];
   // Attached values cannot become separate flags, even when they start with "-".
+  if (policy !== undefined) args.push(`--policy=${policy}`);
   if (options.termsFile !== undefined) args.push(`--terms-file=${options.termsFile}`);
   for (const field of options.fields ?? []) {
     if (typeof field !== "string") throw new TypeError("Each field must be a string.");
     args.push(`--field=${field}`);
   }
   if (options.lang !== undefined) args.push(`--lang=${options.lang}`);
-  return args;
+  return { args, policy };
 }
 
 function runCli<T>(
@@ -243,19 +266,11 @@ function runCli<T>(
   });
 }
 
-function parseResult(bytes: Buffer): MaskResult {
-  const { text, format, counts, warnings } = parseReport(bytes);
-  if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > MAX_OUTPUT) {
-    throw new Error();
-  }
-  return { text, format, counts, warnings };
-}
-
-function parseReport(bytes: Buffer): Omit<MaskResult, "text"> & { text?: unknown } {
+function parseReport(bytes: Buffer, expectedPolicy: Policy | undefined): Omit<MaskResult, "text"> & { text?: unknown } {
   const result: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
   if (typeof result !== "object" || result === null) throw new Error();
 
-  const { text, format, counts, warnings } = result as Partial<MaskResult>;
+  const { text, format, counts, warnings, policy, review } = result as Partial<MaskResult>;
   if (
     typeof format !== "string" ||
     typeof counts !== "object" ||
@@ -267,5 +282,13 @@ function parseReport(bytes: Buffer): Omit<MaskResult, "text"> & { text?: unknown
   ) {
     throw new Error();
   }
-  return { text, format, counts, warnings };
+  const report = { text, format, counts, warnings };
+  if (expectedPolicy === undefined) return report;
+
+  if (policy !== expectedPolicy || !Array.isArray(review) || !review.every((code, index) =>
+    REVIEW_CODES.includes(code) && (index === 0 || review[index - 1] < code)
+  )) {
+    throw new Error();
+  }
+  return { ...report, policy, review };
 }

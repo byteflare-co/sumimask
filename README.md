@@ -18,14 +18,14 @@ See [detection coverage and Japan’s privacy law (Japanese)](PII.ja.md). No mod
 Download an archive for your platform from [Releases](https://github.com/byteflare-co/sumimask/releases), verify its checksum, and put the extracted `sumimask` executable on your `PATH`. Or build the CLI with current stable Rust.
 
 ```sh
-cargo install --locked --git https://github.com/byteflare-co/sumimask --tag v0.2.0 sumimask
+cargo install --locked --git https://github.com/byteflare-co/sumimask --tag v0.3.0 sumimask
 sumimask --version
 ```
 
 Python users can install the matching wheel from the release with `python -m pip install ./sumimask-…whl`. This includes the same command. To build from source with Python 3.11+ and Rust, run the following.
 
 ```sh
-python -m pip install "git+https://github.com/byteflare-co/sumimask.git@v0.2.0"
+python -m pip install "git+https://github.com/byteflare-co/sumimask.git@v0.3.0"
 ```
 
 PDF and image support uses trusted **local** executables on macOS and Linux. Install [Poppler](https://poppler.freedesktop.org/) for PDF and [Tesseract](https://tesseract-ocr.github.io/tessdoc/Command-Line-Usage.html) for OCR. Other formats run without them.
@@ -47,6 +47,19 @@ brew install poppler tesseract tesseract-lang
 | Check without printing the body | `sumimask --check --report --ocr-all share.pdf` |
 
 Add `--strict` to any mode to cover URLs, social handles, digit runs of five or more, possible mixed letter-and-number IDs, some short labeled codes and additional names. This can also hide ordinary links and numbers. For domain-specific terms add `--terms-file` or `--field`.
+
+### Japanese privacy screening
+
+Pass `--policy jp-appi` to include strict matching and mask supported fields such as passport numbers (`[JP_IDENTIFIER]`) and medical history (`[JP_SENSITIVE]`). See the [Japanese coverage guide](PII.ja.md) for examples and limits.
+
+```sh
+sumimask --policy jp-appi --check --report -- input.txt
+sumimask --policy jp-appi --redact --field 部屋番号 --report -o share.pdf -- input.pdf
+```
+
+Reports add `policy` and an ordered, deduplicated `review` array. `BIOMETRIC`, `LINKAGE` and `SPECIAL_CARE` indicate possible biometric, cross-record or sensitive context. A heading can trigger a review even after its value has been masked. A room number alone can remain visible. Use `--field` for extra labels. No result determines legal status.
+
+With this policy, OCR defaults to `jpn+eng` and always includes Japanese. Install the Japanese data. PDF extraction and checks use OCR on every page. Use `mask_file("input.csv", policy="jp-appi")` in Python or `await maskFile("input.csv", { policy: "jp-appi" })` in Node to obtain `result.review`. For strings, pass UTF-8 bytes to `mask_bytes` or `maskBytes` with format `txt` to retain the report.
 
 ### Visual redaction
 
@@ -88,7 +101,7 @@ sumimask scans.pdf --ocr-all --lang jpn+eng -o review.txt
 sumimask --check --report exported.json
 ```
 
-Use `-o` for a new file. Existing paths are refused, including the original and symlinks. Without `-o` the body goes to stdout, so avoid shell redirection to an existing path. `--json` returns an envelope with `text`, `format`, `counts` and `warnings`. **It includes content.** `--report` sends just the last three fields to stderr. `--check` suppresses all body output and exits 1 for matches, 0 for none. Errors exit 2. A normal masking run exits 0 on success.
+Use `-o` for a new file. Existing paths are refused, including the original and symlinks. Without `-o` the body goes to stdout, so avoid shell redirection to an existing path. `--json` returns an envelope with `text`, `format`, `counts` and `warnings`. **It includes content.** `--report` sends metadata only to stderr. With a policy, both JSON outputs also include `policy` and `review`. `--check` suppresses all body output and exits 1 for matches or review cues, 0 for neither. Errors exit 2. A normal masking run exits 0 on success.
 
 ## Python
 
@@ -115,7 +128,7 @@ with open("screenshot.jpg", "rb") as source:
 Use Node.js 20+ with the CLI on `PATH`, or pass a trusted executable path in `binary`. The [Node package](typescript/README.md) starts the local CLI with no shell. It has no runtime npm dependencies.
 
 ```sh
-npm install https://github.com/byteflare-co/sumimask/releases/download/v0.2.0/byteflare-co-sumimask-0.2.0.tgz
+npm install https://github.com/byteflare-co/sumimask/releases/download/v0.3.0/byteflare-co-sumimask-0.3.0.tgz
 ```
 
 ```ts
@@ -129,9 +142,9 @@ const report = await redactFile("scan.pdf", "share.pdf", { strict: true, lang: "
 
 ## Rust
 
-Upgrading from 0.1.0? If you construct `Options` with all fields listed explicitly, add `strict: false` to keep the previous behavior. Struct update syntax with `..Default::default()` picks it up automatically.
+When upgrading from 0.2.0, add `policy: None` to exhaustive `Options` literals. From 0.1.0, also add `strict: false`. Using `..Default::default()` needs no change. To opt in, use `policy: Some(Policy::JpAppi)`. Results have two new fields, `policy` and `review`.
 
-Add `sumimask = { git = "https://github.com/byteflare-co/sumimask", tag = "v0.2.0" }` to your dependencies.
+Add `sumimask = { git = "https://github.com/byteflare-co/sumimask", tag = "v0.3.0" }` to your dependencies.
 
 ```rust
 use sumimask::{mask_text, mask_bytes, Options};
@@ -160,7 +173,7 @@ The skill uses file paths, a separate destination and a check pass. It instructs
 - Built-in rules cover common email addresses, Japanese and international phone formats, Japanese postal codes and 12-digit personal number patterns, Luhn-valid payment card candidates, IPv4, IPv6, MAC addresses, and US SSN patterns. Full-width ASCII is handled. Names, addresses and dates of birth rely on context such as labels, Japanese honorifics or recognized field names. Use literal terms for unlabeled names. Matching is deterministic and has no reversible lookup table.
 - A sensitive field masks its entire value, even a nested object. Null and empty strings stay empty. Additional field names ignore case, width and punctuation. Long numeric scalars can become `[ID]`, including timestamps. Counts are replacements, not distinct people. The [rules](src/detect.rs) and [tests](tests/engine.rs) show examples.
 - Duplicate or colliding keys, ambiguous CSV quotation, row-width mismatches and formula-like spreadsheet cells can fail the whole operation. Output is intended as data. Avoid executing it as markup or code.
-- The byte limits are 32 MiB for input files, 4 MiB for text or extracted bodies and 16 MiB for output text. Office archives allow 2,048 entries and 64 MiB expanded. External tools have a 20-second limit per invocation and share a 120-second document budget. Images allow 13 megapixels and 8,192 pixels per side. PDFs allow 32 pages. A blank or unreadable page can fail the entire input. OCR defaults to English. Document layout, hidden data and transcription fidelity are not guaranteed.
+- The byte limits are 32 MiB for input files, 4 MiB for text or extracted bodies and 16 MiB for output text. Office archives allow 2,048 entries and 64 MiB expanded. External tools have a 20-second limit per invocation and share a 120-second document budget. Images allow 13 megapixels and 8,192 pixels per side. PDFs allow 32 pages. A blank or unreadable page can fail the entire input. OCR defaults to English unless a policy adds languages. Document layout, hidden data and transcription fidelity are not guaranteed.
 - Use an isolated environment with memory, time and network limits when processing untrusted files. The library runs in the caller's process. It does not sandbox parsers or third-party executables. Review [security guidance](SECURITY.md) before deployment.
 
 ## Development

@@ -31,30 +31,47 @@ class MaskResult:
     format: str
     counts: dict[str, int]
     warnings: list[str]
+    policy: str | None = None
+    review: list[str] = field(default_factory=list)
 
 
-def _process(data, path, format, terms, fields, lang, ocr_all, encoding, strict):
+def _process(
+    data, path, format, terms, fields, lang, ocr_all, encoding, strict, policy
+):
     if isinstance(terms, str) or isinstance(fields, str):
         raise TypeError("terms and fields must be sequences of strings")
     try:
         return MaskResult(
             *_native.process(
-                data, path, format, (terms, fields, lang, ocr_all, encoding, strict)
+                data,
+                path,
+                format,
+                (terms, fields, lang, ocr_all, encoding, strict, policy),
             )
         )
     except ValueError as error:
         raise MaskError(str(error)) from None
 
 
-def mask_text(text: str, *, terms: Sequence[str] = (), strict: bool = False) -> str:
-    """Replace detected spans and optional literal terms in a string."""
+def mask_text(
+    text: str,
+    *,
+    terms: Sequence[str] = (),
+    strict: bool = False,
+    policy: str | None = None,
+) -> str:
+    """Replace detected spans and optional literal terms in a string.
+
+    Use ``mask_bytes(text.encode("utf-8"), "txt", policy="jp-appi")``
+    to receive policy review codes alongside the masked text.
+    """
     if not isinstance(text, str):
         raise TypeError("text must be a string")
     try:
         encoded = text.encode("utf-8")
     except UnicodeEncodeError:
         raise MaskError("invalid text encoding") from None
-    return mask_bytes(encoded, "txt", terms=terms, strict=strict).text
+    return mask_bytes(encoded, "txt", terms=terms, strict=strict, policy=policy).text
 
 
 def mask_bytes(
@@ -67,11 +84,14 @@ def mask_bytes(
     ocr_all: bool = False,
     encoding: str = "utf-8",
     strict: bool = False,
+    policy: str | None = None,
 ) -> MaskResult:
     """Mask bytes with an explicit input format, for example 'json' or 'pdf'."""
     if not isinstance(format, str) or not isinstance(data, bytes):
         raise TypeError("provide bytes and a format string")
-    return _process(data, None, format, terms, fields, lang, ocr_all, encoding, strict)
+    return _process(
+        data, None, format, terms, fields, lang, ocr_all, encoding, strict, policy
+    )
 
 
 def mask_file(
@@ -84,30 +104,48 @@ def mask_file(
     ocr_all: bool = False,
     encoding: str = "utf-8",
     strict: bool = False,
+    policy: str | None = None,
 ) -> MaskResult:
     """Read a local file and return a masked result without modifying the file."""
     return _process(
-        None, os.fspath(path), format, terms, fields, lang, ocr_all, encoding, strict
+        None,
+        os.fspath(path),
+        format,
+        terms,
+        fields,
+        lang,
+        ocr_all,
+        encoding,
+        strict,
+        policy,
     )
 
 
 @dataclass(frozen=True)
 class RedactionReport:
-    """Counts, warnings and output format only. Always review the resulting pixels."""
+    """Output format, counts, warnings and policy review codes. Review the resulting pixels."""
 
     format: str
     counts: dict[str, int]
     warnings: list[str]
+    policy: str | None = None
+    review: list[str] = field(default_factory=list)
 
 
-def _redact(data, path, format, output, terms, fields, lang, strict, whole_line):
+def _redact(
+    data, path, format, output, terms, fields, lang, strict, whole_line, policy
+):
     if isinstance(terms, str) or isinstance(fields, str):
         raise TypeError("terms and fields must be sequences of strings")
     try:
-        result, fmt, counts, warnings = _native.redact(
-            data, path, format, output, (terms, fields, lang, strict, whole_line)
+        result, *report_fields = _native.redact(
+            data,
+            path,
+            format,
+            output,
+            (terms, fields, lang, strict, whole_line, policy),
         )
-        return result, RedactionReport(fmt, counts, warnings)
+        return result, RedactionReport(*report_fields)
     except ValueError as error:
         raise MaskError(str(error)) from None
 
@@ -121,6 +159,7 @@ def redact_file(
     lang: str = "eng",
     strict: bool = False,
     whole_line: bool = False,
+    policy: str | None = None,
 ) -> RedactionReport:
     """Save a new redacted PNG or raster-only PDF without overwriting any file."""
     _, report = _redact(
@@ -133,6 +172,7 @@ def redact_file(
         lang,
         strict,
         whole_line,
+        policy,
     )
     return report
 
@@ -146,12 +186,13 @@ def redact_bytes(
     lang: str = "eng",
     strict: bool = False,
     whole_line: bool = False,
+    policy: str | None = None,
 ) -> tuple[bytes, RedactionReport]:
     """Redact an image or PDF entirely in memory and return new bytes and a report."""
     if not isinstance(data, bytes) or not isinstance(format, str):
         raise TypeError("provide bytes and a format string")
     result, report = _redact(
-        data, None, format, None, terms, fields, lang, strict, whole_line
+        data, None, format, None, terms, fields, lang, strict, whole_line, policy
     )
     return bytes(result), report
 

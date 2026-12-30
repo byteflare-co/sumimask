@@ -5,7 +5,7 @@ Install the CLI from [GitHub Releases](https://github.com/byteflare-co/sumimask/
 and add `sumimask` to your `PATH`. Install the npm tarball from the same release.
 
 ```sh
-npm install https://github.com/byteflare-co/sumimask/releases/download/v0.2.0/byteflare-co-sumimask-0.2.0.tgz
+npm install https://github.com/byteflare-co/sumimask/releases/download/v0.3.0/byteflare-co-sumimask-0.3.0.tgz
 ```
 
 ```ts
@@ -26,6 +26,33 @@ All three functions accept `binary` to select a trusted CLI executable,
 Use `strict: true` for broader matching of links, numbers, codes and names. Input is limited to 32 MiB and output text to 16 MiB and redacted binary files to 64 MiB, with additional
 format-specific limits enforced by the CLI. Failures reject the promise.
 
+## Japanese APPI policy
+
+All four functions accept `policy: "jp-appi"` with Sumimask CLI 0.3.0 or later.
+The policy includes strict matching, uses Japanese in addition to the configured
+OCR languages, and reads both the text layer and OCR text when extracting PDF
+text. Install the Japanese Tesseract language data for OCR.
+
+```ts
+const result = await maskBytes(
+  new TextEncoder().encode("病歴：架空値"),
+  "txt",
+  { policy: "jp-appi" },
+);
+// result.text is "病歴：[JP_SENSITIVE]" and result.review is ["SPECIAL_CARE"].
+```
+
+`maskBytes`, `maskFile`, and `redactFile` include `policy` and `review` when
+the policy is requested. Use `maskBytes` with UTF-8 bytes and the `"txt"` format
+if you need review codes for a string. `maskText` still returns a string.
+
+`review` lists reasons for manual review separately from the replacement counts.
+It contains only applicable codes from `BIOMETRIC`, `LINKAGE`, and
+`SPECIAL_CARE`, in alphabetical order with no duplicates, values, source text,
+or positions. An empty list means the CLI returned no review codes. With the
+policy omitted, results omit both fields. An invalid policy option or a CLI
+response missing valid policy metadata when requested rejects the promise.
+
 ## Redact images and PDFs
 
 ```ts
@@ -44,7 +71,7 @@ extension and use a new output path.
 
 `redactFile` returns a `RedactionReport` with `format` (`"png"` or `"pdf"`),
 `counts`, and `warnings`. It accepts `binary`, `termsFile`, `fields`, `lang`,
-`strict` and `wholeLine`. Set `wholeLine` to redact entire matching lines.
+`strict`, `wholeLine`, and `policy`. Set `wholeLine` to redact entire matching lines.
 Failures reject the promise with a message that omits file paths and CLI output.
 Review the redacted file before sharing.
 

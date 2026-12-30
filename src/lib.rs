@@ -20,6 +20,8 @@ pub const MAX_INPUT: usize = 32 * 1024 * 1024;
 pub const MAX_TEXT: usize = 4 * 1024 * 1024;
 pub const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 
+mod appi;
+pub use appi::Policy;
 pub mod cli;
 mod detect;
 mod documents;
@@ -50,6 +52,8 @@ pub struct Options {
     pub lang: String,
     /// Also mask URLs, handles and possible identifiers. May mask ordinary data.
     pub strict: bool,
+    /// Enable a named policy. JpAppi includes strict matching.
+    pub policy: Option<Policy>,
     pub ocr_all: bool,
     pub encoding: String,
 }
@@ -61,6 +65,7 @@ impl Default for Options {
             fields: vec![],
             lang: "eng".into(),
             strict: false,
+            policy: None,
             ocr_all: false,
             encoding: "utf-8".into(),
         }
@@ -75,11 +80,17 @@ pub struct MaskResult {
     pub format: String,
     pub counts: BTreeMap<String, usize>,
     pub warnings: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<Policy>,
+    /// Distinct manual review cues. No original strings or positions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<Vec<&'static str>>,
 }
 
 impl MaskResult {
     pub fn detected(&self) -> bool {
         self.counts.values().any(|&n| n > 0)
+            || self.review.as_ref().is_some_and(|cues| !cues.is_empty())
     }
 }
 
@@ -187,7 +198,7 @@ pub fn mask_bytes(data: &[u8], format: &str, options: &Options) -> Result<MaskRe
         "yml" => "yaml",
         s => s,
     };
-    let mut m = Masker::new(&options.terms, &options.fields)?.with_strict(options.strict);
+    let mut m = Masker::configured(options)?;
     let mut warnings = vec![];
     let mut output = "txt";
     let text = match fmt {
@@ -196,11 +207,13 @@ pub fn mask_bytes(data: &[u8], format: &str, options: &Options) -> Result<MaskRe
             office::mask_office(data, fmt, &mut m)?
         }
         "pdf" | "png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff" | "webp" => {
-            let body = visual::extract_visual(&mut m, data, fmt, options.ocr_all, &options.lang)?;
+            let ocr_all = options.ocr_all || options.policy.is_some();
+            let body =
+                visual::extract_visual(&mut m, data, fmt, ocr_all, &options.ocr_languages())?;
             documents::require_text(&body)?;
             warnings.push(EXTRACT);
             warnings.push(OCR);
-            if fmt == "pdf" && !options.ocr_all {
+            if fmt == "pdf" && !ocr_all {
                 warnings.push("Images on PDF pages with a text layer are omitted. Use --ocr-all to recognize entire pages.");
             }
             body
@@ -236,7 +249,10 @@ pub fn mask_bytes(data: &[u8], format: &str, options: &Options) -> Result<MaskRe
     }
     // Extractors can decode control characters absent from the raw input.
     check_controls(&text)?;
+    let review = m.review(&mut warnings);
     Ok(MaskResult {
+        policy: options.policy,
+        review,
         text,
         format: output.into(),
         counts: m.counts,

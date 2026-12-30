@@ -351,7 +351,7 @@ impl Body {
             return Err(EMPTY);
         }
         let mut out = String::new();
-        let mut pending = false;
+        let mut pending = None;
         for block in self.blocks {
             if !out.is_empty() {
                 append(&mut out, "\n", MAX_OUTPUT)?;
@@ -363,7 +363,7 @@ impl Body {
                     append(&mut out, &masked, MAX_OUTPUT)?;
                 }
                 Block::Table(rows) => {
-                    pending = false;
+                    pending = None;
                     mask_rows(&rows, masker, &mut out)?;
                 }
             }

@@ -1,9 +1,37 @@
-use crate::{mask_bytes, mask_file, Options};
-use pyo3::{exceptions::PyValueError, prelude::*};
+use crate::{mask_bytes, mask_file, Options, Policy};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyString, PyStringMethods},
+};
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
 
-type Settings = (Vec<String>, Vec<String>, String, bool, String, bool);
-type Response = (String, String, BTreeMap<String, usize>, Vec<&'static str>);
+type Settings = (
+    Vec<String>,
+    Vec<String>,
+    String,
+    bool,
+    String,
+    bool,
+    Option<Py<PyString>>,
+);
+type Response = (
+    String,
+    String,
+    BTreeMap<String, usize>,
+    Vec<&'static str>,
+    Option<&'static str>,
+    Vec<&'static str>,
+);
+
+fn parse_policy(py: Python<'_>, policy: Option<Py<PyString>>) -> PyResult<Option<Policy>> {
+    let Some(policy) = policy else {
+        return Ok(None);
+    };
+    let invalid = || PyValueError::new_err("unsupported policy");
+    let policy = policy.bind(py).to_str().map_err(|_| invalid())?;
+    policy.parse().map(Some).map_err(|_| invalid())
+}
 
 #[pyfunction]
 #[pyo3(signature = (data, path, format, settings))]
@@ -14,7 +42,7 @@ fn process(
     format: Option<&str>,
     settings: Settings,
 ) -> PyResult<Response> {
-    let (terms, fields, lang, ocr_all, encoding, strict) = settings;
+    let (terms, fields, lang, ocr_all, encoding, strict, policy) = settings;
     let options = Options {
         terms,
         fields,
@@ -22,6 +50,7 @@ fn process(
         ocr_all,
         encoding,
         strict,
+        policy: parse_policy(py, policy)?,
     };
     let result = py
         .detach(move || match (data, path) {
@@ -30,14 +59,30 @@ fn process(
             _ => Err(crate::MaskError("provide one input")),
         })
         .map_err(|e| PyValueError::new_err(e.0))?;
-    Ok((result.text, result.format, result.counts, result.warnings))
+    Ok((
+        result.text,
+        result.format,
+        result.counts,
+        result.warnings,
+        result.policy.map(|policy| policy.as_str()),
+        result.review.unwrap_or_default(),
+    ))
 }
 
-type RedactSettings = (Vec<String>, Vec<String>, String, bool, bool);
+type RedactSettings = (
+    Vec<String>,
+    Vec<String>,
+    String,
+    bool,
+    bool,
+    Option<Py<PyString>>,
+);
 type RedactResponse = (
     Option<Vec<u8>>,
     &'static str,
     BTreeMap<String, usize>,
+    Vec<&'static str>,
+    Option<&'static str>,
     Vec<&'static str>,
 );
 #[pyfunction]
@@ -50,12 +95,13 @@ fn redact(
     output: Option<PathBuf>,
     settings: RedactSettings,
 ) -> PyResult<RedactResponse> {
-    let (terms, fields, lang, strict, whole_line) = settings;
+    let (terms, fields, lang, strict, whole_line, policy) = settings;
     let options = Options {
         terms,
         fields,
         lang,
         strict,
+        policy: parse_policy(py, policy)?,
         ..Options::default()
     };
     let (bytes, report) = py
@@ -70,7 +116,14 @@ fn redact(
             _ => Err(crate::MaskError("provide one redaction input")),
         })
         .map_err(|e| PyValueError::new_err(e.0))?;
-    Ok((bytes, report.format, report.counts, report.warnings))
+    Ok((
+        bytes,
+        report.format,
+        report.counts,
+        report.warnings,
+        report.policy.map(|policy| policy.as_str()),
+        report.review.unwrap_or_default(),
+    ))
 }
 
 #[pyfunction]

@@ -19,11 +19,11 @@ $ printf '氏名：見本 太郎\n連絡先：demo@example.org、090-1234-5678\n
 [リリース](https://github.com/byteflare-co/sumimask/releases) から環境に合うファイルを取得し、チェックサムを照合してください。コマンドは展開した `sumimask` をパスの通ったディレクトリに置きます。安定版 Rust があればソースからもインストールできます。
 
 ```sh
-cargo install --locked --git https://github.com/byteflare-co/sumimask --tag v0.2.0 sumimask
+cargo install --locked --git https://github.com/byteflare-co/sumimask --tag v0.3.0 sumimask
 sumimask --version
 ```
 
-Python 3.11 以降ではリリースの対応する wheel を pip でインストールすると、コマンドも使えます。Rust があれば `python -m pip install "git+https://github.com/byteflare-co/sumimask.git@v0.2.0"` でも導入できます。
+Python 3.11 以降ではリリースの対応する wheel を pip でインストールすると、コマンドも使えます。Rust があれば `python -m pip install "git+https://github.com/byteflare-co/sumimask.git@v0.3.0"` でも導入できます。
 
 PDF には Poppler、画像やスキャンの文字認識には Tesseract と言語データが必要です。macOS と Linux で利用できます。
 
@@ -49,6 +49,19 @@ sudo apt-get install poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr
 
 単語の一部だけが一致した場合も、その語全体を塗ります。`--whole-line` は文字認識上の行全体を塗ります。件数は黒塗り領域の目安です。検出ゼロでも警告付きで保存するため、目視確認が必要です。顔、署名の画像、QR コード、手書き、小さな文字、文脈のない氏名などは残ることがあります。白紙を含め、元の文字も認識結果も得られないページがあると処理全体が失敗します。黒塗り出力の上限は 64 MiB です。縦横の差が描画時の丸めで区別できないほぼ正方形のページでは、安全のため停止する場合があります。
 
+## 日本の個人情報保護法を参考にした確認
+
+`--policy jp-appi` は `--strict` の範囲に加え、旅券番号・既往歴などの項目の値を伏せます。報告の `counts` は置換や黒塗りの件数、`review` は生体情報・他の資料との照合・要配慮情報について人が確認する理由です。たとえば「部屋番号：302」は確認理由 `LINKAGE` が付き、値が残ります。番号も伏せる場合は `--field 部屋番号` を指定します。[対応表と出力例](PII.ja.md) を参照してください。
+
+```sh
+sumimask --policy jp-appi --check --report -- input.txt
+sumimask --policy jp-appi --redact --field 部屋番号 --report -o share.pdf -- input.pdf
+```
+
+画像・PDF では日本語の文字認識データが必要です。既定は `jpn+eng` で、日本語を省いた言語指定にも `jpn` を加えます。PDF は抽出・検査でも全ページを文字認識します。未指定時の既定は従来どおりです。
+
+Python の `mask_file("input.csv", policy="jp-appi")`、TypeScript の `await maskFile("input.csv", { policy: "jp-appi" })` からも `result.review` を取得できます。文字列だけを返す関数では確認理由を取得できません。文字列を検査するときは UTF-8 に変換し、形式を `txt` にして `mask_bytes` または `maskBytes` を使います。
+
 ## 用途別の例
 
 ```sh
@@ -67,7 +80,7 @@ sumimask --check --report exported.json
 
 - `-o` は新規ファイル専用です。既存のファイルがあると停止します。省略すると処理後の本文を標準出力へ書きます。
 - `--report` は分類別の件数と出力形式、注意事項を標準エラーに出します。`--json` は処理後の本文も含むので、本文をログに残したくない場合は避けてください。
-- `--check` は本文を出しません。終了コードは検出なしが 0、検出ありが 1、処理エラーが 2 です。通常のマスク処理は成功時に 0 を返します。
+- `--check` は本文を出しません。終了コードは検出も確認理由もなければ 0、どちらかがあれば 1、処理エラーが 2 です。通常のマスク処理は成功時に 0 を返します。
 - `--terms-file` は UTF-8 で1行に1語の辞書を読みます。`--field` は複数指定できます。文字コードは既定で UTF-8 です。`--encoding shift_jis`、`utf-16le`、`utf-16be` も指定できます。
 
 ## テキスト処理の対応範囲
@@ -89,7 +102,7 @@ HTML の CSS や Word の継承スタイルで隠した文字も抽出される�
 
 ## Rust での移行
 
-0.1.0 で `Options` の全項目を列挙している場合は、従来どおりに使うために `strict: false` を追加します。`..Default::default()` を使っていれば変更は不要です。
+0.2.0 で `Options` の全項目を列挙している場合は `policy: None` を追加します。0.1.0 からは `strict: false` も追加します。`..Default::default()` で構築していればそのまま使えます。新しい規則を有効にするには `policy: Some(Policy::JpAppi)` を指定します。結果の構造体には `policy` と `review` が加わりました。
 
 ## Python
 
@@ -111,7 +124,7 @@ with open("input.jpg", "rb") as source:
 Node.js 20 以降とインストール済みのコマンドを使います。
 
 ```sh
-npm install https://github.com/byteflare-co/sumimask/releases/download/v0.2.0/byteflare-co-sumimask-0.2.0.tgz
+npm install https://github.com/byteflare-co/sumimask/releases/download/v0.3.0/byteflare-co-sumimask-0.3.0.tgz
 ```
 
 ```ts

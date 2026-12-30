@@ -83,6 +83,7 @@ fn field_token(value: &str, kind: &str, m: &mut Masker) -> String {
 
 pub(crate) fn mask_cell(value: &str, field: Option<&str>, m: &mut Masker) -> Result<String> {
     if let Some(kind) = field {
+        m.observe(value);
         return Ok(field_token(value, kind, m));
     }
     // Long numbers can contain identifiers even in decimal or exponent
@@ -102,11 +103,38 @@ pub(crate) fn mask_cell(value: &str, field: Option<&str>, m: &mut Masker) -> Res
     m.mask(value)
 }
 
+// Whole-value replacement can hide nested review cues. Inspect only the
+// subtree being removed, once, while respecting the mapping depth bound.
+fn observe_removed(val: &Value, m: &Masker, depth: usize) -> Result<()> {
+    if depth > 64 {
+        return Err(LIMIT);
+    }
+    match val {
+        Value::Object(map) => {
+            for (key, value) in map {
+                m.observe(key);
+                observe_removed(value, m, depth + 1)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                observe_removed(item, m, depth + 1)?;
+            }
+        }
+        Value::String(s) => m.observe(s),
+        _ => (),
+    }
+    Ok(())
+}
+
 fn transform(val: Value, header: &str, m: &mut Masker, depth: usize) -> Result<Value> {
     if depth > 64 {
         return Err(LIMIT);
     }
     if let Some(kind) = m.field_kind(header) {
+        if m.has_policy() {
+            observe_removed(&val, m, depth)?;
+        }
         return Ok(match val {
             Value::Null => Value::Null,
             Value::String(s) => field_token(&s, kind, m).into(),
