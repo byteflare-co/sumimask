@@ -544,7 +544,10 @@ impl Appi {
                         let before = &line[start..label.start()];
                         let separated = tail.trim_start().starts_with([':', '='])
                             || before.trim_end().ends_with(['|', '｜'])
-                            || (!value.is_empty() && before.trim_end().ends_with([';', '；']))
+                            // A bare identifier heading can introduce the next
+                            // line. A bare care term can be part of a list.
+                            || ((kind == IDENTIFIER || !value.is_empty())
+                                && before.trim_end().ends_with([';', '；']))
                             || boundaries.peek().is_some_and(|b| b.start() < label.start());
                         if !separated || before.trim().is_empty() {
                             continue;

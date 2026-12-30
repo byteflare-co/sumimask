@@ -291,6 +291,18 @@ fn an_empty_field_does_not_consume_a_following_multiword_heading() -> Result<()>
 
 #[test]
 fn custom_values_with_colons_and_punctuation_in_japanese_forms() -> Result<()> {
+    for heading in ["在留カード番号", "Passport No."] {
+        for sep in [";", "；", " ; "] {
+            let input = format!("旅券番号：A17{sep}{heading}\nB19\n次回は来週");
+            let result = mask(&input, "txt")?;
+            assert_eq!(
+                result.text,
+                format!("旅券番号：[JP_IDENTIFIER]{sep}{heading}\n[JP_IDENTIFIER]\n次回は来週")
+            );
+            assert_eq!(result.counts.get("JP_IDENTIFIER"), Some(&2));
+            assert!(mask(&result.text, "txt")?.counts.is_empty());
+        }
+    }
     let mut opts = policy();
     opts.fields = vec!["会員コード".into(), "旅券.番号".into()];
     let src = "会員コード：\nABC:123\n旅券.番号：\n部屋番号：302";
