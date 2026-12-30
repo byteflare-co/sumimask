@@ -264,6 +264,7 @@ fn an_empty_field_does_not_consume_a_following_multiword_heading() -> Result<()>
         opts.fields = fields;
         for next in [
             "Passport No.:",
+            "Passport No.",
             "Passport number:",
             "【旅券番号】：",
             "旅 券 番 号 ：",
@@ -284,6 +285,30 @@ fn an_empty_field_does_not_consume_a_following_multiword_heading() -> Result<()>
             mask_bytes(no_value.as_bytes(), "txt", &opts)?.text,
             no_value
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn custom_values_with_colons_and_punctuation_in_japanese_forms() -> Result<()> {
+    let mut opts = policy();
+    opts.fields = vec!["会員コード".into(), "旅券.番号".into()];
+    let src = "会員コード：\nABC:123\n旅券.番号：\n部屋番号：302";
+    let r = mask_bytes(src.as_bytes(), "txt", &opts)?;
+    assert_eq!(r.text, "会員コード：\n[CUSTOM]\n旅券.番号：\n部屋番号：302");
+    assert_eq!(r.counts.get("CUSTOM"), Some(&1));
+    for (raw, expected) in [
+        ("旅券番号. A17", "旅券番号. [JP_IDENTIFIER]"),
+        (
+            "旅券番号：\nPassport No.\nA17",
+            "旅券番号：\nPassport No.\n[JP_IDENTIFIER]",
+        ),
+        (
+            "病歴：喘息；アレルギー\n次回は来週",
+            "病歴：[JP_SENSITIVE]\n次回は来週",
+        ),
+    ] {
+        assert_eq!(mask(raw, "txt")?.text, expected);
     }
     Ok(())
 }

@@ -159,7 +159,8 @@ pub(super) fn find_page_hits(
         }
 
         let mut matches = Vec::new();
-        if pending == Some("CUSTOM") && !line.is_empty() {
+        if pending == Some("CUSTOM") && !line.is_empty() && masker.custom_continuation(&spaced.text)
+        {
             matches.push((0..line.len(), "CUSTOM"));
         }
         if masker.has_policy() {
@@ -686,6 +687,10 @@ mod tests {
         let (hits, _) = find_page_hits(&rows[2..], &m, false, pending)?;
         assert!(hits.is_empty());
         assert_eq!(m.ends_with_pending_field("病歴：\n精神障害", None), None);
+        let (hits, _) = find_page_hits(&[line(&["部屋番号：302"])], &m, false, Some("CUSTOM"))?;
+        assert!(hits.is_empty());
+        let (hits, _) = find_page_hits(&[line(&["ABC:123"])], &m, false, Some("CUSTOM"))?;
+        assert_eq!(hits.len(), 1);
         Ok(())
     }
 

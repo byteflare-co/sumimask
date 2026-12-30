@@ -224,6 +224,13 @@ impl Masker {
         self.pending_field(line).then_some(CUSTOM)
     }
 
+    pub(crate) fn custom_continuation(&self, line: &str) -> bool {
+        !self
+            .appi
+            .as_ref()
+            .is_some_and(|policy| policy.known_heading(&fold_width(line)))
+    }
+
     fn collect_fields(&self, text: &str, matches: &mut Vec<Span>, mut pending: bool) -> Result<()> {
         let mut offset = 0;
         // A pipe embedded in an identifier is data, e.g. "AX|B7".
@@ -253,12 +260,11 @@ impl Masker {
         for (end, sep) in boundaries {
             let line = text[offset..end].trim_end();
             if !line.is_empty() {
-                let value_start =
-                    if pending && !self.appi.as_ref().is_some_and(|p| p.begins_field(line)) {
-                        Some(line.len() - line.trim_start().len())
-                    } else {
-                        self.custom_value_start(line)
-                    };
+                let value_start = if pending && self.custom_continuation(line) {
+                    Some(line.len() - line.trim_start().len())
+                } else {
+                    self.custom_value_start(line)
+                };
                 pending = self.pending_field(line);
                 if let Some(start) = value_start.filter(|&s| s < line.len()) {
                     let value = &line[start..];

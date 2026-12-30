@@ -334,6 +334,14 @@ fn after_label(tail: &str) -> &str {
     tail.strip_prefix([']', '】', ')']).unwrap_or(tail)
 }
 
+fn canonical_label(label: &str) -> String {
+    label
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 fn label_pattern(s: &str) -> String {
     s.chars()
         .map(|c| regex::escape(&c.to_string()))
@@ -367,7 +375,7 @@ fn make_rules() -> Result<Rules> {
         .into_iter()
         .map(|s| {
             let name = label_pattern(s);
-            if *s == "passportno" {
+            if *s == "passportno" || (!s.is_ascii() && IDS.contains(s)) {
                 format!(r"{name}\.?")
             } else {
                 name
@@ -443,22 +451,28 @@ impl Appi {
         }
     }
 
-    pub(crate) fn begins_field(&self, line: &str) -> bool {
-        if self.rules.leading_field.is_match(line) {
-            return true;
-        }
-        // A multiword heading ("Passport No.:") can immediately follow
-        // an empty field. Recognize its punctuation just as in scan().
+    /// An explicit custom field can contain a value such as "ABC:123".
+    /// Only a known heading should end that field without masking its value.
+    pub(crate) fn known_heading(&self, line: &str) -> bool {
         let line = line
             .trim_start()
             .trim_start_matches(['[', '【', '('])
             .trim_start();
+        if let Some((key, _)) = line.split_once([':', '=']) {
+            if key.len() <= 256 && LINK_CUES.contains(&canonical_label(key).as_str()) {
+                return true;
+            }
+        }
         self.rules.labels.find(line).is_some_and(|label| {
+            let tail = after_label(&line[label.end()..]).trim_start();
             label.start() == 0
-                && after_label(&line[label.end()..])
-                    .trim_start()
-                    .starts_with([':', '='])
+                && (tail.starts_with([':', '='])
+                    || (tail.is_empty() && IDS.contains(&canonical_label(label.as_str()).as_str())))
         })
+    }
+
+    fn begins_field(&self, line: &str) -> bool {
+        self.rules.leading_field.is_match(line) || self.known_heading(line)
     }
 
     pub(crate) fn trailing_label(&self, text: &str, pending: Pending) -> Pending {
@@ -512,12 +526,7 @@ impl Appi {
                     {
                         continue;
                     }
-                    let key = label
-                        .as_str()
-                        .chars()
-                        .filter(|c| c.is_alphanumeric())
-                        .flat_map(char::to_lowercase)
-                        .collect::<String>();
+                    let key = canonical_label(label.as_str());
                     let Some(kind) = field(&key) else { continue };
                     let tail = if japanese_value {
                         &tail['は'.len_utf8()..]
@@ -534,7 +543,8 @@ impl Appi {
                         }
                         let before = &line[start..label.start()];
                         let separated = tail.trim_start().starts_with([':', '='])
-                            || before.trim_end().ends_with([';', '；', '|', '｜'])
+                            || before.trim_end().ends_with(['|', '｜'])
+                            || (!value.is_empty() && before.trim_end().ends_with([';', '；']))
                             || boundaries.peek().is_some_and(|b| b.start() < label.start());
                         if !separated || before.trim().is_empty() {
                             continue;
