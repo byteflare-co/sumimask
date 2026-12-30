@@ -361,7 +361,14 @@ fn make_rules() -> Result<Rules> {
     names.sort_by_key(|s| std::cmp::Reverse(s.len()));
     let alternatives = names
         .into_iter()
-        .map(|s| label_pattern(s))
+        .map(|s| {
+            let name = label_pattern(s);
+            if *s == "passportno" {
+                format!(r"{name}\.?")
+            } else {
+                name
+            }
+        })
         .collect::<Vec<_>>()
         .join("|");
     let labels = Regex::new(&format!(r"(?i:{alternatives})")).map_err(|_| INVALID)?;
@@ -413,11 +420,7 @@ impl Appi {
     // Use the same canonical key as structured value masking. Separators
     // such as dots in medical.history disappear when matching a field.
     pub(crate) fn observe_field(&self, key: &str) {
-        for (index, fields) in [BIO_FIELDS, LINK_CUES, CARE_FIELDS].iter().enumerate() {
-            if fields.contains(&key) {
-                self.seen.set(self.seen.get() | (1 << index));
-            }
-        }
+        self.observe(key);
     }
 
     pub(crate) fn observe(&self, raw: &str) {
@@ -436,10 +439,10 @@ impl Appi {
         }
     }
 
-    pub(crate) fn trailing_label(&self, line: &str) -> Pending {
+    pub(crate) fn trailing_label(&self, text: &str, pending: Pending) -> Pending {
         // Reuse the same field boundaries as detection. The no-op callback
         // cannot return an error or affect the replacement counts.
-        self.scan(line, None, |_, _, _| Ok(())).ok().flatten()
+        self.scan(text, pending, |_, _, _| Ok(())).ok().flatten()
     }
 
     pub(crate) fn review(&self) -> Vec<&'static str> {
@@ -467,6 +470,9 @@ impl Appi {
                     .take()
                     .filter(|_| !self.rules.leading_field.is_match(line))
                     .map(|kind| (0, kind));
+                // Walk column boundaries once. A heading in a new column
+                // starts a field even if OCR dropped the colon.
+                let mut boundaries = self.rules.next_field.find_iter(line).peekable();
                 for label in self.rules.labels.find_iter(line) {
                     let prefix = &line[..label.start()];
                     if label
@@ -478,7 +484,7 @@ impl Appi {
                     }
                     let tail = &line[label.end()..];
                     // Bracketed form headings and "Passport No.: A17".
-                    let tail = tail.strip_prefix([']', '】', ')', '.']).unwrap_or(tail);
+                    let tail = tail.strip_prefix([']', '】', ')']).unwrap_or(tail);
                     let japanese_value = !label.as_str().is_ascii() && tail.starts_with('は');
                     if !japanese_value
                         && !tail.is_empty()
@@ -503,9 +509,14 @@ impl Appi {
                         // A value can contain or end in another label, e.g.
                         // 病歴：精神障害. Only an explicit second field can
                         // end the first one. Otherwise mask the whole value.
-                        if !tail.trim_start().starts_with([':', '='])
-                            || line[start..label.start()].trim().is_empty()
-                        {
+                        while boundaries.peek().is_some_and(|b| b.start() < start) {
+                            boundaries.next();
+                        }
+                        let before = &line[start..label.start()];
+                        let separated = tail.trim_start().starts_with([':', '='])
+                            || before.trim_end().ends_with([';', '；', '|', '｜'])
+                            || boundaries.peek().is_some_and(|b| b.start() < label.start());
+                        if !separated || before.trim().is_empty() {
                             continue;
                         }
                         self.value(
@@ -554,6 +565,52 @@ impl Appi {
             )
         {
             emit(start, start + value.len(), kind)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mask_bytes;
+
+    #[test]
+    fn every_declared_field_and_review_term_survives_normalization() -> Result<()> {
+        let options = Options {
+            policy: Some(Policy::JpAppi),
+            ..Default::default()
+        };
+        for (fields, kind, code) in [
+            (IDS, IDENTIFIER, None),
+            (BIO_FIELDS, IDENTIFIER, Some("BIOMETRIC")),
+            (CARE_FIELDS, SENSITIVE, Some("SPECIAL_CARE")),
+        ] {
+            for key in fields {
+                for (fmt, input) in [
+                    ("txt", format!("{key}：AX7")),
+                    ("txt", format!("{key}：\nAX7")),
+                    ("csv", format!("{key}\nAX7\n")),
+                    ("json", serde_json::json!({*key: "AX7"}).to_string()),
+                ] {
+                    let result = mask_bytes(input.as_bytes(), fmt, &options)?;
+                    assert!(!result.text.contains("AX7"), "{key} in {fmt}");
+                    assert_eq!(result.counts.get(kind), Some(&1), "{key} in {fmt}");
+                    if let Some(code) = code {
+                        assert!(result.review.unwrap().contains(&code), "{key} in {fmt}");
+                    }
+                }
+            }
+        }
+        for (cues, code) in [
+            (BIO_CUES, "BIOMETRIC"),
+            (LINK_CUES, "LINKAGE"),
+            (CARE_CUES, "SPECIAL_CARE"),
+        ] {
+            for cue in cues {
+                let result = mask_bytes(cue.as_bytes(), "txt", &options)?;
+                assert!(result.review.unwrap().contains(&code), "{cue}");
+            }
         }
         Ok(())
     }

@@ -112,7 +112,7 @@ fn observe_removed(val: &Value, m: &Masker, depth: usize) -> Result<()> {
     match val {
         Value::Object(map) => {
             for (key, value) in map {
-                m.observe(key);
+                m.observe_key(key);
                 observe_removed(value, m, depth + 1)?;
             }
         }

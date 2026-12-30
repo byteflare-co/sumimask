@@ -171,7 +171,7 @@ pub(super) fn find_page_hits(
                 }
             }
         }
-        pending = masker.ends_with_pending_field(&spaced.text);
+        pending = masker.ends_with_pending_field(&spaced.text, pending);
         // A literal term may cross a field boundary or include punctuation.
         if masker.has_terms() {
             let mut joined = Projection {
@@ -661,6 +661,31 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].kind, "CUSTOM");
         assert_eq!(found[0].rect, rows[1][0].rect);
+        Ok(())
+    }
+
+    #[test]
+    fn sensitive_suffix_consumed_as_a_value_does_not_cover_the_next_line_or_page() -> Result<()> {
+        let m = Masker::configured(&crate::Options {
+            policy: Some(crate::Policy::JpAppi),
+            ..Default::default()
+        })?;
+        let rows = [
+            line(&["病歴："]),
+            line(&["精神障害"]),
+            line(&["次回は来週"]),
+        ];
+        let (hits, left) = find_page_hits(&rows, &m, false, None)?;
+        assert_eq!(hits.len(), 1);
+        assert!(left.is_none());
+        let (_, pending) = find_page_hits(&rows[..1], &m, false, None)?;
+        assert_eq!(pending, Some(appi::SENSITIVE));
+        let (hits, pending) = find_page_hits(&rows[1..2], &m, false, pending)?;
+        assert_eq!(hits.len(), 1);
+        assert!(pending.is_none());
+        let (hits, _) = find_page_hits(&rows[2..], &m, false, pending)?;
+        assert!(hits.is_empty());
+        assert_eq!(m.ends_with_pending_field("病歴：\n精神障害", None), None);
         Ok(())
     }
 

@@ -62,6 +62,13 @@ impl Masker {
         }
     }
 
+    pub(crate) fn observe_key(&self, key: &str) {
+        if let Some(policy) = &self.appi {
+            policy.observe(key);
+            policy.observe_field(&self.rules.field_key(key));
+        }
+    }
+
     pub(crate) fn has_policy(&self) -> bool {
         self.appi.is_some()
     }
@@ -175,14 +182,17 @@ impl Masker {
             }
             segment = pos + ch.len_utf8();
         }
-        if line.len() <= 2048 && self.field_kind(line) == Some(CUSTOM) {
+        // An explicitly configured field can also have a policy category.
+        // Keep its syntax available even if only this matcher understands it.
+        let selected =
+            |label: &str| label.len() <= 2048 && self.fields.contains(&self.rules.field_key(label));
+        if selected(line) {
             return Some(line.len());
         }
         // An OCR engine can turn a gap between columns into a single space.
         let start = line.trim_start();
         let (label, rest) = start.split_once(char::is_whitespace)?;
-        (label.len() <= 2048 && self.field_kind(label) == Some(CUSTOM))
-            .then(|| line.len() - rest.trim_start().len())
+        selected(label).then(|| line.len() - rest.trim_start().len())
     }
 
     fn pending_field(&self, line: &str) -> bool {
@@ -201,10 +211,13 @@ impl Masker {
         self.ends_in_custom_label(key)
     }
 
-    pub(crate) fn ends_with_pending_field(&self, text: &str) -> Pending {
+    pub(crate) fn ends_with_pending_field(&self, text: &str, previous: Pending) -> Pending {
+        // Derive the next state from the same text and incoming field as
+        // the actual pass, including preceding lines within a page or block.
         let line = text.trim_end().lines().next_back()?;
         if let Some(policy) = &self.appi {
-            if let Some(kind) = policy.trailing_label(&fold_width(line)) {
+            let pending = previous.filter(|kind| *kind != CUSTOM);
+            if let Some(kind) = policy.trailing_label(&fold_width(text), pending) {
                 return Some(kind);
             }
         }

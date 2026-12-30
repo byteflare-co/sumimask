@@ -96,8 +96,8 @@ fn extract_pdf(
         let masked = merge_views(page, &recognized, masker, pending)?;
         // Capture a trailing label before replacing any other field in that row.
         pending = masker
-            .ends_with_pending_field(page)
-            .or_else(|| masker.ends_with_pending_field(&recognized));
+            .ends_with_pending_field(page, pending)
+            .or_else(|| masker.ends_with_pending_field(&recognized, pending));
         append_page(&mut result, &masked)?;
     }
     // Preserve context for a field label at the bottom of a page.
@@ -737,7 +737,7 @@ mod tests {
     #[test]
     fn page_continuations_cover_both_views_and_respect_token_edges() -> Result<()> {
         let mut m = Masker::new(&[], &["member_ref".into()])?;
-        let pending = m.ends_with_pending_field("member_ref=AX7 member_ref=\n");
+        let pending = m.ends_with_pending_field("member_ref=AX7 member_ref=\n", None);
         assert_eq!(pending, Some("CUSTOM"));
         assert_eq!(
             merge_views("BZ9", "BZ9/", &mut m, pending)?,

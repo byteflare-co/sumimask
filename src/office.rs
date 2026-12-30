@@ -359,7 +359,7 @@ impl Body {
             match block {
                 Block::Text(text) => {
                     let masked = masker.mask_with_pending(&text, pending)?;
-                    pending = masker.ends_with_pending_field(&text);
+                    pending = masker.ends_with_pending_field(&text, pending);
                     append(&mut out, &masked, MAX_OUTPUT)?;
                 }
                 Block::Table(rows) => {

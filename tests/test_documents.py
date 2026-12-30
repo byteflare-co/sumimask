@@ -224,3 +224,12 @@ def test_appi_office_preserves_context_and_unrelated_fields():
     assert "A17" not in out.text and "顔認証" not in out.text and "302" in out.text
     assert out.counts == {"JP_IDENTIFIER": 1, "JP_SENSITIVE": 1}
     assert out.review == ["BIOMETRIC", "LINKAGE", "SPECIAL_CARE"]
+
+
+def test_appi_split_paragraph_value_with_sensitive_suffix_stops_at_next_line():
+    doc = Document()
+    for row in ["病歴：", "精神障害", "次回は来週"]:
+        doc.add_paragraph(row)
+    out = mask_bytes(serialized(doc), "docx", policy="jp-appi")
+    assert out.text == "病歴：\n[JP_SENSITIVE]\n次回は来週"
+    assert out.counts == {"JP_SENSITIVE": 1}

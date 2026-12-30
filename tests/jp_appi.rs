@@ -208,3 +208,51 @@ fn explicit_fields_keep_fallback_and_normalized_keys_keep_cues() -> Result<()> {
     assert_eq!(result.review, mask(&result.text, "json")?.review);
     Ok(())
 }
+
+#[test]
+fn column_boundaries_and_whitespace_fields_retain_all_values_for_masking() -> Result<()> {
+    let mut opts = policy();
+    opts.fields = vec!["旅券.番号".into()];
+    for sep in [" ", "\t", "：", "\n", "\r\n\n", " = "] {
+        let input = format!("旅券.番号{sep}A17");
+        let result = mask_bytes(input.as_bytes(), "txt", &opts)?;
+        assert!(!result.text.contains("A17"), "{input}");
+        assert_eq!(result.counts.values().sum::<usize>(), 1);
+        assert!(mask_bytes(result.text.as_bytes(), "txt", &opts)?
+            .counts
+            .is_empty());
+    }
+    for sep in [
+        " | ",
+        " ｜ ",
+        "; ",
+        "；",
+        " | 状態：完了 | ",
+        " | Public | ",
+    ] {
+        for label in ["旅券番号", "在留カード番号"] {
+            let input = format!("旅券番号：A17{sep}{label} B19");
+            let r = mask(&input, "txt")?;
+            assert_eq!(
+                r.text,
+                format!("旅券番号：[JP_IDENTIFIER]{sep}{label} [JP_IDENTIFIER]"),
+                "{input}"
+            );
+            assert_eq!(r.counts.get("JP_IDENTIFIER"), Some(&2));
+            assert!(mask(&r.text, "txt")?.counts.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn normalized_cues_are_included_inside_a_removed_field() -> Result<()> {
+    for key in ["face.embedding", "face.recognition"] {
+        let raw = json!({"medical.history":{key:"test"}});
+        let r = mask(&raw.to_string(), "json")?;
+        assert_eq!(r.review, Some(vec!["BIOMETRIC", "SPECIAL_CARE"]));
+    }
+    let text = "He won the race. Results follow.";
+    assert_eq!(mask(text, "txt")?.text, text);
+    Ok(())
+}

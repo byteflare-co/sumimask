@@ -146,7 +146,7 @@ pub(crate) fn markup(input: &str, fmt: &str, m: &mut Masker) -> Result<String> {
                     if m.has_policy() {
                         for n in node.descendants() {
                             if n.is_element() {
-                                m.observe(n.tag_name().name());
+                                m.observe_key(n.tag_name().name());
                             }
                             if n.is_text() {
                                 m.observe(n.text().unwrap_or_default());
