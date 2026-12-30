@@ -410,6 +410,16 @@ impl Appi {
         })
     }
 
+    // Use the same canonical key as structured value masking. Separators
+    // such as dots in medical.history disappear when matching a field.
+    pub(crate) fn observe_field(&self, key: &str) {
+        for (index, fields) in [BIO_FIELDS, LINK_CUES, CARE_FIELDS].iter().enumerate() {
+            if fields.contains(&key) {
+                self.seen.set(self.seen.get() | (1 << index));
+            }
+        }
+    }
+
     pub(crate) fn observe(&self, raw: &str) {
         if raw.is_empty() || self.seen.get() == 7 {
             return;
@@ -467,6 +477,8 @@ impl Appi {
                         continue;
                     }
                     let tail = &line[label.end()..];
+                    // Bracketed form headings and "Passport No.: A17".
+                    let tail = tail.strip_prefix([']', '】', ')', '.']).unwrap_or(tail);
                     let japanese_value = !label.as_str().is_ascii() && tail.starts_with('は');
                     if !japanese_value
                         && !tail.is_empty()
@@ -488,9 +500,12 @@ impl Appi {
                     };
                     let value = tail.trim_start_matches([' ', '\t', '=', ':']);
                     if let Some((start, old_kind)) = active {
-                        // A value can itself be a label, e.g. 病歴：障害.
-                        // Leave it inside the active field even at line end.
-                        if line[start..label.start()].trim().is_empty() {
+                        // A value can contain or end in another label, e.g.
+                        // 病歴：精神障害. Only an explicit second field can
+                        // end the first one. Otherwise mask the whole value.
+                        if !tail.trim_start().starts_with([':', '='])
+                            || line[start..label.start()].trim().is_empty()
+                        {
                             continue;
                         }
                         self.value(

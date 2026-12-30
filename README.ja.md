@@ -60,7 +60,7 @@ sumimask --policy jp-appi --redact --field 部屋番号 --report -o share.pdf --
 
 画像・PDF では日本語の文字認識データが必要です。既定は `jpn+eng` で、日本語を省いた言語指定にも `jpn` を加えます。PDF は抽出・検査でも全ページを文字認識します。未指定時の既定は従来どおりです。
 
-Python の `mask_file("input.csv", policy="jp-appi")`、TypeScript の `await maskFile("input.csv", { policy: "jp-appi" })` からも `result.review` を取得できます。文字列だけを返す関数では確認理由を取得できません。文字列を検査するときは UTF-8 に変換し、形式を `txt` にして `mask_bytes` または `maskBytes` を使います。
+Python の `mask_file("input.csv", policy="jp-appi")`、TypeScript の `await maskFile("input.csv", { policy: "jp-appi" })` からも `result.review` を取得できます。Python では設定した場合だけ、結果が `PolicyMaskResult` または `PolicyRedactionReport` になり、`policy` と `review` が加わります。文字列だけを返す関数では確認理由を取得できません。文字列を検査するときは UTF-8 に変換し、形式を `txt` にして `mask_bytes` または `maskBytes` を使います。
 
 ## 用途別の例
 

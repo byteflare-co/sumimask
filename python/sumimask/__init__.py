@@ -10,6 +10,8 @@ from . import _native
 __all__ = [
     "MaskError",
     "MaskResult",
+    "PolicyMaskResult",
+    "PolicyRedactionReport",
     "RedactionReport",
     "mask_bytes",
     "mask_file",
@@ -31,8 +33,14 @@ class MaskResult:
     format: str
     counts: dict[str, int]
     warnings: list[str]
-    policy: str | None = None
-    review: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class PolicyMaskResult(MaskResult):
+    """Additional metadata present only when a policy was selected."""
+
+    policy: str
+    review: list[str]
 
 
 def _process(
@@ -41,14 +49,15 @@ def _process(
     if isinstance(terms, str) or isinstance(fields, str):
         raise TypeError("terms and fields must be sequences of strings")
     try:
-        return MaskResult(
-            *_native.process(
-                data,
-                path,
-                format,
-                (terms, fields, lang, ocr_all, encoding, strict, policy),
-            )
+        *result, selected, review = _native.process(
+            data,
+            path,
+            format,
+            (terms, fields, lang, ocr_all, encoding, strict, policy),
         )
+        if selected is not None:
+            return PolicyMaskResult(*result, selected, review)
+        return MaskResult(*result)
     except ValueError as error:
         raise MaskError(str(error)) from None
 
@@ -85,7 +94,7 @@ def mask_bytes(
     encoding: str = "utf-8",
     strict: bool = False,
     policy: str | None = None,
-) -> MaskResult:
+) -> MaskResult | PolicyMaskResult:
     """Mask bytes with an explicit input format, for example 'json' or 'pdf'."""
     if not isinstance(format, str) or not isinstance(data, bytes):
         raise TypeError("provide bytes and a format string")
@@ -105,7 +114,7 @@ def mask_file(
     encoding: str = "utf-8",
     strict: bool = False,
     policy: str | None = None,
-) -> MaskResult:
+) -> MaskResult | PolicyMaskResult:
     """Read a local file and return a masked result without modifying the file."""
     return _process(
         None,
@@ -128,8 +137,14 @@ class RedactionReport:
     format: str
     counts: dict[str, int]
     warnings: list[str]
-    policy: str | None = None
-    review: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class PolicyRedactionReport(RedactionReport):
+    """Additional metadata present only when a policy was selected."""
+
+    policy: str
+    review: list[str]
 
 
 def _redact(
@@ -138,13 +153,15 @@ def _redact(
     if isinstance(terms, str) or isinstance(fields, str):
         raise TypeError("terms and fields must be sequences of strings")
     try:
-        result, *report_fields = _native.redact(
+        result, *report_fields, selected, review = _native.redact(
             data,
             path,
             format,
             output,
             (terms, fields, lang, strict, whole_line, policy),
         )
+        if selected is not None:
+            return result, PolicyRedactionReport(*report_fields, selected, review)
         return result, RedactionReport(*report_fields)
     except ValueError as error:
         raise MaskError(str(error)) from None
@@ -160,7 +177,7 @@ def redact_file(
     strict: bool = False,
     whole_line: bool = False,
     policy: str | None = None,
-) -> RedactionReport:
+) -> RedactionReport | PolicyRedactionReport:
     """Save a new redacted PNG or raster-only PDF without overwriting any file."""
     _, report = _redact(
         None,
@@ -187,7 +204,7 @@ def redact_bytes(
     strict: bool = False,
     whole_line: bool = False,
     policy: str | None = None,
-) -> tuple[bytes, RedactionReport]:
+) -> tuple[bytes, RedactionReport | PolicyRedactionReport]:
     """Redact an image or PDF entirely in memory and return new bytes and a report."""
     if not isinstance(data, bytes) or not isinstance(format, str):
         raise TypeError("provide bytes and a format string")

@@ -135,6 +135,11 @@ pub(super) fn find_page_hits(
     whole_line: bool,
     mut pending: Pending,
 ) -> Result<(Vec<Hit>, Pending)> {
+    // A page may have only an OCR view or only a text layer. An empty
+    // view must not carry an already-consumed field into the next page.
+    if lines.is_empty() {
+        return Ok((Vec::new(), None));
+    }
     let mut hits = Vec::new();
     for line in lines {
         let mut spaced = Projection {
@@ -664,7 +669,10 @@ mod tests {
         let m = Masker::new(&[], &["member_ref".into()])?;
         let (_, pending) = find_page_hits(&[line(&["member_ref::"])], &m, false, None)?;
         assert_eq!(pending, Some("CUSTOM"));
+        let (_, empty_view) = find_page_hits(&[], &m, false, pending)?;
         let (found, remaining) = find_page_hits(&[line(&["AX7"])], &m, false, pending)?;
+        let (third, _) = find_page_hits(&[line(&["Public"])], &m, false, empty_view.or(remaining))?;
+        assert!(third.is_empty());
         assert_eq!(found.len(), 1);
         assert!(remaining.is_none());
         Ok(())

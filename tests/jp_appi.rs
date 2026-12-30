@@ -59,6 +59,17 @@ fn sensitive_value_that_looks_like_a_label_is_still_hidden() -> Result<()> {
         "病歴：[JP_SENSITIVE]\n診断名：[JP_SENSITIVE]\nOK\n既往歴：\n[JP_SENSITIVE]"
     );
     assert_eq!(r.counts.get("JP_SENSITIVE"), Some(&3));
+    for value in ["精神障害", "食物アレルギー", "発達障害 あり", "精神 障害"] {
+        let input = format!("病歴：{value}\n次回は来週");
+        let result = mask(&input, "txt")?;
+        assert_eq!(result.text, "病歴：[JP_SENSITIVE]\n次回は来週");
+        assert_eq!(result.counts.get("JP_SENSITIVE"), Some(&1));
+    }
+    let r = mask("病歴：架空例　旅券番号：A17\nPassport No.: B19", "txt")?;
+    assert_eq!(
+        r.text,
+        "病歴：[JP_SENSITIVE]　旅券番号：[JP_IDENTIFIER]\nPassport No.: [JP_IDENTIFIER]"
+    );
     Ok(())
 }
 
@@ -172,5 +183,28 @@ fn multiple_formats_use_the_same_policy() -> Result<()> {
         assert_eq!(r.counts.get("JP_SENSITIVE"),Some(&1),"{fmt}");
         assert_eq!(r.review,Some(vec!["LINKAGE","SPECIAL_CARE"]),"{fmt}");
     }
+    Ok(())
+}
+
+#[test]
+fn explicit_fields_keep_fallback_and_normalized_keys_keep_cues() -> Result<()> {
+    let mut opts = policy();
+    opts.fields = vec!["旅券番号".into(), "病歴".into()];
+    let input = "【旅券番号】：A17\n病歴：架空例\n旅券番号：B17";
+    let result = mask_bytes(input.as_bytes(), "txt", &opts)?;
+    assert!(!result.text.contains("A17"));
+    assert!(result
+        .text
+        .ends_with("病歴：[JP_SENSITIVE]\n旅券番号：[JP_IDENTIFIER]"));
+    let again = mask_bytes(result.text.as_bytes(), "txt", &opts)?;
+    assert!(again.counts.is_empty());
+    assert_eq!(again.text, result.text);
+    let input = r#"{"medical.history":"Test","face.embedding":"Z","room.number":"8"}"#;
+    let result = mask(input, "json")?;
+    assert_eq!(
+        result.review,
+        Some(vec!["BIOMETRIC", "LINKAGE", "SPECIAL_CARE"])
+    );
+    assert_eq!(result.review, mask(&result.text, "json")?.review);
     Ok(())
 }

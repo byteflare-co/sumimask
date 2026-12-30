@@ -568,6 +568,22 @@ def test_repeated_custom_field_across_pdf_pages(tmp_path):
         assert json.loads(probe.stderr)["counts"]["CUSTOM"] >= 2
 
 
+def test_image_only_pdf_consumes_field_once_across_three_pages(tmp_path):
+    source, output = tmp_path / "scanned.pdf", tmp_path / "masked.pdf"
+    doc = canvas.Canvas(str(source), pagesize=(600, 200))
+    for value in ("Member:", "Example", "Public"):
+        im = Image.new("RGB", (1200, 400), WHITE)
+        ImageDraw.Draw(im).text(
+            (100, 95), value, fill=INK, font=ImageFont.load_default(size=100)
+        )
+        doc.drawImage(ImageReader(im), 0, 0, width=600, height=200)
+        doc.showPage()
+    doc.save()
+    report(redact(source, output, "--field", "Member"), "pdf", {"CUSTOM": 1})
+    assert_solid(render_page(output, 2), (65, 71, 149, 89))
+    assert render_page(output, 3).crop((65, 71, 149, 89)).getextrema()[2][0] > 30
+
+
 def test_jp_appi_redacted_pdf_and_check_share_context_across_pages(tmp_path):
     src = tmp_path / "form.pdf"
     dst = tmp_path / "result.pdf"

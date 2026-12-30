@@ -51,9 +51,6 @@ impl Masker {
         let mut m = Self::new(&options.terms, &options.fields)?
             .with_strict(options.strict || options.policy.is_some());
         if options.policy.is_some() {
-            // A repeated --field must not toggle the replacement back and
-            // forth between a policy marker and [CUSTOM] on strict rescans.
-            m.fields.retain(|key| appi::field(key).is_none());
             m.appi = Some(Appi::new()?);
         }
         Ok(m)
@@ -251,7 +248,10 @@ impl Masker {
                 pending = self.pending_field(line);
                 if let Some(start) = value_start.filter(|&s| s < line.len()) {
                     let value = &line[start..];
-                    if value != "[CUSTOM]" {
+                    if !(value == "[CUSTOM]"
+                        || self.appi.is_some()
+                            && matches!(value, "[JP_SENSITIVE]" | "[JP_IDENTIFIER]"))
+                    {
                         push_match(matches, offset, start, line.len(), CUSTOM, 0)?;
                     }
                 }
@@ -275,7 +275,8 @@ impl Masker {
             return None;
         }
         let key = self.rules.field_key(key);
-        if self.appi.is_some() {
+        if let Some(policy) = &self.appi {
+            policy.observe_field(&key);
             if let Some(kind) = appi::field(&key) {
                 return Some(kind);
             }
@@ -491,7 +492,9 @@ impl Masker {
                 .filter(|previous| span.start < previous.end)
             {
                 previous.end = previous.end.max(span.end);
-                if span.priority < previous.priority {
+                if matches!(span.kind, appi::IDENTIFIER | appi::SENSITIVE)
+                    || span.priority < previous.priority
+                {
                     previous.kind = span.kind;
                     previous.priority = span.priority;
                 }

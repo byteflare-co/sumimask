@@ -59,7 +59,7 @@ sumimask --policy jp-appi --redact --field 部屋番号 --report -o share.pdf --
 
 Reports add `policy` and an ordered, deduplicated `review` array. `BIOMETRIC`, `LINKAGE` and `SPECIAL_CARE` indicate possible biometric, cross-record or sensitive context. A heading can trigger a review even after its value has been masked. A room number alone can remain visible. Use `--field` for extra labels. No result determines legal status.
 
-With this policy, OCR defaults to `jpn+eng` and always includes Japanese. Install the Japanese data. PDF extraction and checks use OCR on every page. Use `mask_file("input.csv", policy="jp-appi")` in Python or `await maskFile("input.csv", { policy: "jp-appi" })` in Node to obtain `result.review`. For strings, pass UTF-8 bytes to `mask_bytes` or `maskBytes` with format `txt` to retain the report.
+With this policy, OCR defaults to `jpn+eng` and always includes Japanese. Install the Japanese data. PDF extraction and checks use OCR on every page. Use `mask_file("input.csv", policy="jp-appi")` in Python or `await maskFile("input.csv", { policy: "jp-appi" })` in Node to obtain `result.review`. Python returns a `PolicyMaskResult` or `PolicyRedactionReport` with the extra fields only for an active policy. For strings, pass UTF-8 bytes to `mask_bytes` or `maskBytes` with format `txt` to retain the report.
 
 ### Visual redaction
 

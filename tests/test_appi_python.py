@@ -45,12 +45,16 @@ def test_json_policy_through_bytes_and_file(tmp_path):
     assert path.read_bytes() == data
 
 
-def test_inactive_policy_has_independent_empty_review_lists():
+def test_inactive_policy_preserves_the_legacy_result_shape():
     first = sumimask.mask_bytes(b"Ordinary heading", "txt")
     second = sumimask.mask_bytes(b"Ordinary heading", "txt", policy=None)
-    assert first.policy is second.policy is None
-    assert first.review == second.review == []
-    assert first.review is not second.review
+    assert first == second
+    assert set(vars(first)) == {"text", "format", "counts", "warnings"}
+    assert type(first) is sumimask.MaskResult
+    active = sumimask.mask_bytes(b"Ordinary heading", "txt", policy="jp-appi")
+    assert isinstance(active, sumimask.PolicyMaskResult)
+    assert active.policy == "jp-appi" and active.review == []
+    assert set(vars(active)) == set(vars(first)) | {"policy", "review"}
 
 
 def test_image_policy_through_extraction_and_redaction(tmp_path):
